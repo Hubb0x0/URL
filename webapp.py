@@ -330,7 +330,10 @@ async function launch(){
   poll(j.job_id);
 }
 function setStatus(t){document.getElementById('status').textContent=t;}
-const STAGE={seeds:'seeds',katana:'katana',discover:'découverte',archives:'archives',
+const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignoré)',
+  discover:'robots/sitemap…',extract_js:'extraction JS…',crawl:'crawl en cours…',
+  discover_done:'découverte',common_crawl:'Common Crawl…',wayback:'Wayback…',
+  crtsh:'crt.sh… (peut être long)',archives:'archives',
   generated:'génération',validating:'validation en cours'};
 async function poll(id){
   let r=await fetch('/status/'+id);let j=await r.json();

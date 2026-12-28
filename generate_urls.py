@@ -1065,8 +1065,13 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
             note("katana_missing", 0)
 
     if g("discover") or g("extract_js") or g("crawl"):
+        # Progression PAR source : chaque appel réseau peut être lent (crawl
+        # jusqu'à max_pages, sitemaps récursifs...), donc on signale l'étape en
+        # cours *avant* l'appel pour que l'UI ne reste pas figée sur l'étape
+        # précédente.
         for base in list(urls):
             if g("discover"):
+                note("discover", len(discovered))
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
                 discovered += paths
                 for sm in sitemaps:
@@ -1074,27 +1079,35 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
                 discovered += discovery.fetch_sitemap_urls(
                     base.rstrip("/") + "/sitemap.xml", user_agent=ua)
             if g("extract_js"):
+                note("extract_js", len(discovered))
                 discovered += discovery.extract_js_endpoints(base, user_agent=ua)
             if g("crawl"):
+                note("crawl", len(discovered))
                 discovered += discovery.crawl(
                     base, max_depth=g("crawl_depth") or 2,
                     max_pages=g("max_pages") or 100, user_agent=ua)
-        note("discover", len(discovered))
+        note("discover_done", len(discovered))
 
     if g("common_crawl") or g("wayback") or g("crt_sh"):
         domains = ([g("cc_domain")] if g("cc_domain")
                    else _domains_from_urls(urls))
         crt_seen = set()
         for domain in domains:
+            # crt.sh / Wayback / Common Crawl sont souvent lents (plusieurs
+            # dizaines de secondes par domaine) : on nomme la source + le
+            # domaine en cours avant chaque appel.
             if g("common_crawl"):
+                note("common_crawl", len(discovered))
                 discovered += discovery.fetch_common_crawl_urls(
                     domain, date=g("cc_date") or "latest", user_agent=ua)
             if g("wayback"):
+                note("wayback", len(discovered))
                 discovered += discovery.fetch_wayback_urls(domain, user_agent=ua)
             if g("crt_sh"):
                 base = _registrable(domain)
                 if base and base not in crt_seen:
                     crt_seen.add(base)
+                    note("crtsh", len(discovered))
                     discovered += discovery.fetch_crtsh_hosts(base, user_agent=ua)
         note("archives", len(discovered))
 

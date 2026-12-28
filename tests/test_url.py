@@ -131,6 +131,20 @@ def test_registrable():
     assert gen._registrable("localhost") == "localhost"
 
 
+def test_registrable_multi_level_suffixes():
+    # Le vrai bug : un suffixe public multi-niveaux ne doit pas être pris pour
+    # le domaine enregistrable (sinon crt.sh est interrogé sur tout le suffixe).
+    assert gen._registrable("sub.exemple.co.uk") == "exemple.co.uk"
+    assert gen._registrable("truc.com.au:8443") == "truc.com.au"
+    assert gen._registrable("www.site.gouv.fr") == "site.gouv.fr"
+    assert gen._registrable("a.b.c.exemple.co.jp") == "exemple.co.jp"
+    assert gen._registrable("exemple.co.uk") == "exemple.co.uk"
+    # Le suffixe simple reste un suffixe simple.
+    assert gen._registrable("deep.sub.exemple.com") == "exemple.com"
+    # Adresse IPv4 littérale : son propre « domaine », pas « 1.1 ».
+    assert gen._registrable("192.168.1.1") == "192.168.1.1"
+
+
 # --- ranking.py : score d'exposition -----------------------------------------------
 
 def test_site_scores_only_counts_live():

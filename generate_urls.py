@@ -882,16 +882,92 @@ def _domains_from_urls(urls: List[str]) -> List[str]:
     return domains
 
 
-def _registrable(netloc: str) -> str:
-    """Domaine enregistrable approché (2 derniers labels), sans userinfo ni port.
+# Suffixes publics multi-niveaux courants (sous-ensemble de la Public Suffix
+# List). Sert à déduire le vrai eTLD+1 : ``exemple.co.uk`` -> ``exemple.co.uk``
+# (et non ``co.uk``), pour amorcer crt.sh sur le bon domaine au lieu d'interroger
+# tout le suffixe. Pour une couverture PSL complète, installez ``tldextract`` :
+# il est alors utilisé automatiquement (en mode hors-ligne, snapshot embarqué).
+_MULTI_LABEL_SUFFIXES = frozenset({
+    # Royaume-Uni
+    "co.uk", "org.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk",
+    "ac.uk", "gov.uk", "mod.uk", "nhs.uk", "police.uk", "nic.uk",
+    # Australie
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    # Japon
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ad.jp", "ed.jp", "gr.jp",
+    "lg.jp",
+    # Brésil
+    "com.br", "net.br", "org.br", "gov.br", "edu.br",
+    # Inde
+    "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "gov.in",
+    "ac.in", "edu.in", "res.in",
+    # France (DOM/suffixes publics)
+    "gouv.fr", "com.fr", "asso.fr", "nom.fr", "prd.fr", "tm.fr",
+    # Nouvelle-Zélande
+    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "geek.nz", "school.nz",
+    # Afrique du Sud
+    "co.za", "net.za", "org.za", "gov.za", "ac.za", "web.za",
+    # Corée du Sud
+    "co.kr", "ne.kr", "or.kr", "go.kr", "re.kr", "pe.kr", "ac.kr", "hs.kr",
+    # Chine
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    # Israël
+    "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il", "k12.il",
+    # Indonésie
+    "co.id", "or.id", "ac.id", "go.id", "web.id", "net.id",
+    # Thaïlande
+    "co.th", "in.th", "ac.th", "go.th", "or.th", "net.th",
+    # Turquie
+    "com.tr", "gov.tr", "org.tr", "net.tr", "edu.tr", "bel.tr",
+    # Autres « com.<cc> » / « gob.<cc> » répandus
+    "com.mx", "gob.mx", "com.ar", "gob.ar", "com.sg", "com.hk", "com.tw",
+    "com.my", "com.ph", "com.co", "com.pl", "com.ua", "com.ru", "com.sa",
+    "com.eg", "com.ng", "com.pk", "com.bd", "com.vn", "com.ve", "com.pe",
+    "gob.pe", "com.ec", "com.uy", "com.do", "com.gt", "gob.cl", "co.ke",
+})
 
-    Heuristique simple : ne connaît pas la liste des suffixes publics, donc un
-    domaine en suffixe à deux niveaux (``exemple.co.uk``) sera réduit à
-    ``co.uk``. Suffisant pour amorcer crt.sh sur les cas courants.
+try:  # pragma: no cover - dépend de l'environnement
+    import tldextract as _tldextract
+    # suffix_list_urls=() : aucun appel réseau, on se limite au snapshot embarqué.
+    _TLD_EXTRACT = _tldextract.TLDExtract(suffix_list_urls=())
+except Exception:  # pragma: no cover
+    _TLD_EXTRACT = None
+
+
+def _registrable(netloc: str) -> str:
+    """Domaine enregistrable (eTLD+1), sans userinfo ni port.
+
+    Gère les suffixes publics multi-niveaux : ``sub.exemple.co.uk`` ->
+    ``exemple.co.uk`` (et non ``co.uk``), pour amorcer crt.sh sur le bon
+    domaine. ``tldextract`` est utilisé s'il est installé (couverture PSL
+    complète, hors-ligne) ; sinon une liste intégrée des suffixes multi-niveaux
+    courants sert de repli, avec en dernier recours les deux derniers labels.
     """
-    host = (netloc or "").split("@")[-1].split(":")[0].strip().strip(".").lower()
+    host = (netloc or "").split("@")[-1].split(":")[0]
+    host = host.strip().strip("[]").strip(".").lower()
+    if not host:
+        return ""
     labels = host.split(".")
-    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+    # Adresse IPv4 littérale : elle est son propre « domaine ».
+    if len(labels) == 4 and all(p.isdigit() for p in labels):
+        return host
+    if len(labels) < 2:
+        return host
+    # 1) tldextract (PSL complète) si disponible.
+    if _TLD_EXTRACT is not None:
+        try:
+            ext = _TLD_EXTRACT(host)
+            if ext.domain and ext.suffix:
+                return f"{ext.domain}.{ext.suffix}"
+        except Exception:  # pragma: no cover
+            pass
+    # 2) Repli : suffixes multi-niveaux courants intégrés (du plus long au plus
+    #    court ; première correspondance = suffixe le plus spécifique).
+    for i in range(len(labels)):
+        if ".".join(labels[i:]) in _MULTI_LABEL_SUFFIXES:
+            return ".".join(labels[i - 1:]) if i >= 1 else host
+    # 3) Défaut : deux derniers labels.
+    return ".".join(labels[-2:])
 
 
 def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:

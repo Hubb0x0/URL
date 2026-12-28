@@ -1,0 +1,86 @@
+# Global configuration for generate_urls
+# Copy this file to .generate_urls.yml to enable
+
+# Default input/output
+input: example/urls.txt
+output: output.txt
+
+# Generation options
+paths: true
+keys: true
+patterns: true
+smtp: false
+depth: 2
+api_key: true
+extended: false
+
+# Custom paths, keys, and patterns
+paths_list:
+  - /api
+  - /v1
+  - /v2
+  - /admin
+  - /dashboard
+
+keys_list:
+  - STRIPE
+  - AWS
+  - OPENAI
+  - GITHUB
+  - SMTP
+
+patterns_list:
+  - /users
+  - /users/{id}
+  - /products
+  - /products/{id}
+
+# Tranco integration
+tranco: true
+tranco_region:
+  - US
+  - EU
+tranco_category:
+  - ecommerce
+  - social
+tranco_rank_max: 100000
+
+# Common Crawl integration
+cc: true
+cc_domain: example.com
+cc_date: latest
+cc_filter:
+  - https
+  - html
+  - api
+
+# Katana integration
+katana: true
+katana_flags:
+  - -d
+  - "3"
+  - -ef
+  - json
+katana_seed: https://example.com
+katana_mode: crawl
+katana_output: katana_output.txt
+
+# Validation and filtering
+validate: true
+validate_timeout: 5
+filter_type:
+  - api
+  - smtp
+  - admin
+  - key-exposed
+deduplicate: true
+
+# Output formats
+output_format: tsv  # txt, tsv, json, ndjson, html
+
+# Caching
+cache: true
+cache_dir: .generate_urls_cache
+
+# Environment file
+env_file: .env

@@ -51,3 +51,29 @@ https://api.example.com/graphql?openai_key=sk-proj-xyz789
 https://api.example.com/health
 https://api.example.com/status
 https://api.example.com/api/v1/health
+
+# Tranco integration examples (Top 1M domains)
+# These are fetched dynamically via --tranco
+# Example regions: US, EU, FR
+# Example categories: ecommerce, social, finance
+# Example rank_max: 100000 (default)
+# Sample Tranco domains:
+# https://www.google.com
+# https://www.amazon.com
+# https://www.facebook.com
+
+# Common Crawl integration examples
+# Query Common Crawl Index API for discovered URLs
+# Example: --cc --cc-domain example.com --cc-date latest
+# Example filters: https, html, api, json
+# Sample CC URLs:
+# https://www.example.com/path/to/resource
+# https://api.example.com/v1/endpoint
+
+# Katana integration examples
+# Run Katana crawler and integrate results
+# Example: --katana --katana-seed https://example.com --katana-mode crawl --katana-flags "-d 3 -ef json"
+# Example Katana outputs:
+# https://example.com/page1
+# https://example.com/page2
+# https://example.com/api/v1/users

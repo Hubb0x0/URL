@@ -386,7 +386,7 @@ function applyProfile(p){
    'smtp','extensions','api_key'].forEach(i=>setChk(i,full));
   setChk('paths',true); setChk('validate',true);
   document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';
-  document.getElementById('depth').value = full ? 2 : 1;
+  document.getElementById('depth').value = 1;  // pas de pagination /page/N par défaut
 }
 window.addEventListener('DOMContentLoaded',()=>applyProfile('complet'));
 async function launch(){

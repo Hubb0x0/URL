@@ -203,3 +203,34 @@ def test_crtsh_network_error_returns_empty(monkeypatch):
         raise discovery.requests.exceptions.RequestException("down")
     monkeypatch.setattr(discovery.requests, "get", boom)
     assert discovery.fetch_crtsh_hosts("exemple.com") == []
+
+
+# --- Correctifs scan « liste de domaines » (schéma, extensions, pagination) ---
+def test_ensure_scheme():
+    assert gen.ensure_scheme("exemple.com") == "https://exemple.com"
+    assert gen.ensure_scheme("exemple.com/.env") == "https://exemple.com/.env"
+    assert gen.ensure_scheme("http://x.com") == "http://x.com"
+    assert gen.ensure_scheme("https://x.com/a") == "https://x.com/a"
+    assert gen.ensure_scheme("") == ""
+
+
+def test_build_url_list_normalise_le_schema():
+    out = gen.build_url_list({"seed_urls": ["exemple.com"], "paths": True})
+    assert out, "doit produire des URLs"
+    assert all("://" in u for u in out), "toute URL doit avoir un schéma"
+    assert any(u.startswith("https://exemple.com/") for u in out)
+
+
+def test_extension_jamais_collee_a_l_hote():
+    out = gen.generate_extension_variations(["https://exemple.com"])
+    assert "https://exemple.com.csv" not in out  # plus d'hôte bidon
+    out2 = gen.generate_extension_variations(["https://exemple.com/config"])
+    assert "https://exemple.com/config.csv" in out2  # extension sur un chemin: OK
+
+
+def test_pas_de_pagination_par_defaut():
+    out = gen.generate_path_variations(["https://a.com"], paths=[".env"])
+    assert out == ["https://a.com/.env"]
+    assert not any("/page/" in u or "/v1" in u for u in out)
+    deep = gen.generate_path_variations(["https://a.com"], depth=2, paths=[".env"])
+    assert any("/page/1" in u for u in deep)

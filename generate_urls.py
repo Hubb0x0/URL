@@ -73,7 +73,7 @@ DEFAULT_EXTENSIONS = [
     ".yml",
 ]
 
-DEFAULT_DEPTH = 2
+DEFAULT_DEPTH = 1  # 1 = pas de variantes /page/N /vN (bruit) ; >1 pour les activer
 
 # Scoring weights for criticality
 CRITICALITY_WEIGHTS = {
@@ -479,10 +479,23 @@ def load_patterns_config(config_path: str) -> List[str]:
     return []
 
 
+def ensure_scheme(u: str, default: str = "https") -> str:
+    """Préfixe `https://` à un domaine/chemin nu (ex. « exemple.com/.env »).
+    Laisse intacte une URL qui a déjà un schéma. Sans ça, requests refuse de
+    requêter l'URL et TOUT le scan ressort en « error »."""
+    u = (u or "").strip()
+    if not u or "://" in u or u.startswith("//"):
+        return u if "://" in u else (f"{default}:{u}" if u.startswith("//") else u)
+    return f"{default}://{u}"
+
+
 def generate_path_variations(
     urls: List[str], depth: int = DEFAULT_DEPTH, paths: List[str] = None
 ) -> List[str]:
-    """Generate path variations for each URL."""
+    """Generate path variations for each URL.
+
+    `depth` > 1 ajoute des variantes de pagination/version (/page/N, /vN).
+    C'est du bruit spéculatif, désactivé par défaut (depth=1)."""
     if paths is None:
         paths = DEFAULT_PATHS
 
@@ -600,8 +613,12 @@ def generate_extension_variations(
     variations = []
     for url in urls:
         base = url.rstrip("/")
+        # On n'accole l'extension qu'à un CHEMIN (…/fichier -> …/fichier.ext),
+        # jamais à l'hôte nu (sinon « https://domaine.csv », un hôte bidon).
+        has_path = urlparse(base).path not in ("", "/")
         for ext in extensions_list:
-            variations.append(f"{base}{ext}")
+            if has_path:
+                variations.append(f"{base}{ext}")
             variations.append(f"{base}?ext={ext}")
             variations.append(f"{base}?format={ext.lstrip('.')}")
     return variations
@@ -1049,8 +1066,12 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
             except (OSError, ValueError, KeyError):
                 note(name + "_unreadable", 0)
 
+    # Normalise TOUT seed en URL avec schéma (domaine nu -> https://domaine).
+    # Les listes (Tranco, DomCop…) le font déjà ; les seeds collés, lus d'un
+    # fichier ou issus d'archives peuvent être nus -> sinon 100 % d'« error ».
     seen, seeds = set(), []
     for u in urls:
+        u = ensure_scheme(u)
         if u and u not in seen:
             seen.add(u)
             seeds.append(u)

@@ -16,6 +16,10 @@ from urllib.parse import urlparse
 import requests
 from jinja2 import Template
 
+import detection
+import discovery
+import validation
+
 # Default configuration values
 DEFAULT_PATHS = [
     "/api",
@@ -213,7 +217,77 @@ Examples:
         help="Snapshot date for Common Crawl (e.g., 2023-20, latest)",
     )
 
+    # --- Découverte réelle ---
+    parser.add_argument(
+        "--wordlist",
+        type=str,
+        default=None,
+        help="Path to a wordlist file of paths (SecLists-style); overrides default paths",
+    )
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Parse robots.txt and sitemap.xml of each base URL to extract real paths",
+    )
+    parser.add_argument(
+        "--wayback",
+        action="store_true",
+        help="Enrich with URLs from the Wayback Machine (uses --cc-domain or the seed domains)",
+    )
+    parser.add_argument(
+        "--extract-js",
+        action="store_true",
+        help="Fetch each base URL, download its linked JS and extract endpoints",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="YAML/JSON config: paths, patterns, keys, extensions, secret_patterns, secret_weights",
+    )
+
+    # --- Validation / scan de secrets ---
+    parser.add_argument(
+        "--scan-secrets",
+        action="store_true",
+        help="During validation, scan response bodies for exposed secrets (implies --validate)",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=10,
+        help="Number of concurrent validation workers (default: 10)",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="Delay in seconds between requests per worker (rate limiting)",
+    )
+    parser.add_argument(
+        "--user-agent",
+        type=str,
+        default=validation.DEFAULT_USER_AGENT,
+        help="Custom User-Agent header for validation/discovery requests",
+    )
+    parser.add_argument(
+        "--no-verify-tls",
+        action="store_true",
+        help="Disable TLS certificate verification during validation",
+    )
+
     return parser.parse_args()
+
+
+def load_config(config_path: str) -> Dict[str, Any]:
+    """Load a broad YAML/JSON config (paths, patterns, keys, secret_patterns, ...)."""
+    path = Path(config_path)
+    content = path.read_text(encoding="utf-8")
+    if path.suffix in (".yaml", ".yml"):
+        import yaml
+
+        return yaml.safe_load(content) or {}
+    return json.loads(content)
 
 
 def read_urls(input_path: str) -> List[str]:
@@ -374,8 +448,11 @@ def generate_extension_variations(
     return variations
 
 
-def calculate_criticality(url: str) -> int:
-    """Calculate criticality score (0–100) for a URL."""
+def calculate_criticality(url: str, secrets: List[Dict[str, Any]] = None) -> int:
+    """Calculate criticality score (0–100) for a URL.
+
+    If `secrets` (confirmed live findings) are provided, they dominate the score.
+    """
     score = 0
     url_lower = url.lower()
 
@@ -399,29 +476,12 @@ def calculate_criticality(url: str) -> int:
         if ext_type in url_lower:
             score += weight
 
+    # Confirmed secrets dominate (from active validation scan).
+    if secrets:
+        score += detection.secret_score(secrets)
+
     # Cap at 100
     return min(score, 100)
-
-
-def validate_url(url: str, timeout: int = 5) -> Dict[str, Any]:
-    """Perform active HTTP validation on a URL."""
-    result = {
-        "url": url,
-        "status": "pending",
-        "status_code": None,
-        "elapsed_ms": None,
-        "valid": False,
-    }
-    try:
-        response = requests.get(url, timeout=timeout)
-        result["status"] = "success"
-        result["status_code"] = response.status_code
-        result["elapsed_ms"] = int(response.elapsed.total_seconds() * 1000)
-        result["valid"] = response.status_code < 400
-    except requests.exceptions.RequestException as e:
-        result["status"] = "error"
-        result["error"] = str(e)
-    return result
 
 
 def deduplicate_urls(urls: List[str]) -> List[str]:
@@ -439,36 +499,6 @@ def deduplicate_urls(urls: List[str]) -> List[str]:
     return deduped
 
 
-def fetch_common_crawl_urls(
-    domain: str, date: str = "latest"
-) -> List[str]:
-    """Fetch discovered URLs from Common Crawl Index API."""
-    if date == "latest":
-        # Fetch latest snapshot
-        try:
-            resp = requests.get(
-                "https://index.commoncrawl.org/collinfo.json"
-            )
-            snapshots = resp.json()
-            date = snapshots[0]["id"]
-        except Exception:
-            date = "2023-20"
-
-    api_url = f"https://index.commoncrawl.org/CC-MAIN-{date}-index?url={domain}*&output=json"
-    urls = []
-    try:
-        resp = requests.get(api_url)
-        for line in resp.text.strip().split("\n"):
-            if line:
-                data = json.loads(line)
-                url = data.get("url", "")
-                if url:
-                    urls.append(url)
-    except Exception:
-        pass
-    return urls
-
-
 def generate_all_variations(
     urls: List[str],
     paths: bool = False,
@@ -482,6 +512,7 @@ def generate_all_variations(
     custom_paths: List[str] = None,
     custom_keys: List[str] = None,
     custom_patterns: List[str] = None,
+    custom_extensions: List[str] = None,
     patterns_config: str = None,
 ) -> List[str]:
     """Generate all URL variations based on options."""
@@ -512,7 +543,9 @@ def generate_all_variations(
         all_variations.update(api_key_variations)
 
     if extensions or extended:
-        ext_variations = generate_extension_variations(urls)
+        ext_variations = generate_extension_variations(
+            urls, extensions_list=custom_extensions
+        )
         all_variations.update(ext_variations)
 
     return sorted(list(all_variations))
@@ -540,62 +573,87 @@ def export_to_txt(variations: List[str], output_path: str) -> None:
             f.write(f"{url}\n")
 
 
-def export_to_tsv(variations: List[str], output_path: str) -> None:
+def _classify(url: str) -> str:
+    """Infer a coarse type label for a URL."""
+    if "/api" in url or "/v1" in url or "/v2" in url:
+        return "api"
+    elif "/smtp" in url:
+        return "smtp"
+    elif "/graphql" in url:
+        return "graphql"
+    elif "/sitemap" in url:
+        return "sitemap"
+    elif "/robots" in url:
+        return "robots"
+    elif any(ext in url for ext in [".json", ".xml", ".csv"]):
+        return "extension"
+    elif any(key in url for key in ["key=", "token=", "auth="]):
+        return "key-exposed"
+    return "base"
+
+
+def _result_for(results: Dict[str, Any], url: str) -> Dict[str, Any]:
+    """Safe lookup of a validation result for a URL."""
+    return (results or {}).get(url, {}) or {}
+
+
+def export_to_tsv(
+    variations: List[str], output_path: str, results: Dict[str, Any] = None
+) -> None:
     """Export variations to a TSV file with metadata."""
     with open(output_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, delimiter="\t")
-        writer.writerow(["URL", "Type", "Source"])
+        writer.writerow(
+            ["URL", "Type", "Criticality", "Status", "Secrets", "Source"]
+        )
         for url in variations:
-            url_type = "base"
-            if "/api" in url or "/v1" in url or "/v2" in url:
-                url_type = "api"
-            elif "/smtp" in url:
-                url_type = "smtp"
-            elif "/graphql" in url:
-                url_type = "graphql"
-            elif "/sitemap" in url:
-                url_type = "sitemap"
-            elif "/robots" in url:
-                url_type = "robots"
-            elif any(ext in url for ext in [".json", ".xml", ".csv"]):
-                url_type = "extension"
-            elif any(key in url for key in ["key=", "token=", "auth="]):
-                url_type = "key-exposed"
-            writer.writerow([url, url_type, "generate_urls"])
+            r = _result_for(results, url)
+            secrets = r.get("secrets", [])
+            writer.writerow(
+                [
+                    url,
+                    _classify(url),
+                    calculate_criticality(url, secrets),
+                    r.get("status_code") or r.get("status") or "N/A",
+                    len(secrets),
+                    "generate_urls",
+                ]
+            )
 
 
-def export_to_json(variations: List[str], output_path: str) -> None:
+def _json_entry(url: str, results: Dict[str, Any]) -> Dict[str, Any]:
+    r = _result_for(results, url)
+    secrets = r.get("secrets", [])
+    entry = {"url": url, "criticality": calculate_criticality(url, secrets)}
+    if r:
+        entry["status_code"] = r.get("status_code")
+        entry["valid"] = r.get("valid")
+        entry["secrets"] = secrets
+    return entry
+
+
+def export_to_json(
+    variations: List[str], output_path: str, results: Dict[str, Any] = None
+) -> None:
     """Export variations to a JSON file."""
-    data = [
-        {
-            "url": url,
-            "criticality": calculate_criticality(url),
-        }
-        for url in variations
-    ]
+    data = [_json_entry(url, results) for url in variations]
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
-def export_to_ndjson(variations: List[str], output_path: str) -> None:
+def export_to_ndjson(
+    variations: List[str], output_path: str, results: Dict[str, Any] = None
+) -> None:
     """Export variations to an NDJSON file."""
     with open(output_path, "w", encoding="utf-8") as f:
         for url in variations:
-            f.write(
-                json.dumps(
-                    {
-                        "url": url,
-                        "criticality": calculate_criticality(url),
-                    }
-                )
-                + "\n"
-            )
+            f.write(json.dumps(_json_entry(url, results)) + "\n")
 
 
 def export_to_html(
-    variations: List[str], output_path: str, validate: bool = False
+    variations: List[str], output_path: str, results: Dict[str, Any] = None
 ) -> None:
-    """Export variations to an HTML report."""
+    """Export variations to an HTML report (with validation/secret findings)."""
     template = Template(
         """
 <!DOCTYPE html>
@@ -608,10 +666,11 @@ def export_to_html(
         table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
         th, td { padding: 0.5rem; border: 1px solid #ddd; text-align: left; }
         th { background-color: #f5f5f5; }
-        .critical { color: #d9534f; }
+        .critical { color: #d9534f; font-weight: bold; }
         .high { color: #f0ad4e; }
         .medium { color: #5bc0de; }
         .low { color: #5cb85c; }
+        .secret { color: #d9534f; font-family: monospace; }
         .summary { margin-bottom: 2rem; }
         .summary div { margin: 0.5rem 0; }
     </style>
@@ -621,7 +680,8 @@ def export_to_html(
     <div class="summary">
         <div>Total URLs: {{ total }}</div>
         <div>Average Criticality: {{ avg_criticality }}</div>
-        <div>Validation Status: {{ validation_status }}</div>
+        <div>Validation: {{ validation_status }}</div>
+        <div>URLs with exposed secrets: {{ secret_count }}</div>
     </div>
     <table>
         <thead>
@@ -629,6 +689,7 @@ def export_to_html(
                 <th>URL</th>
                 <th>Criticality</th>
                 <th>Status</th>
+                <th>Secrets</th>
             </tr>
         </thead>
         <tbody>
@@ -636,7 +697,12 @@ def export_to_html(
             <tr class="{% if item.criticality >= 70 %}critical{% elif item.criticality >= 50 %}high{% elif item.criticality >= 30 %}medium{% else %}low{% endif %}">
                 <td>{{ item.url }}</td>
                 <td>{{ item.criticality }}</td>
-                <td>{{ item.status or 'N/A' }}</td>
+                <td>{{ item.status }}</td>
+                <td class="secret">
+                    {%- for s in item.secrets -%}
+                    {{ s.type }} ({{ s.sample }}){% if not loop.last %}, {% endif %}
+                    {%- endfor -%}
+                </td>
             </tr>
             {% endfor %}
         </tbody>
@@ -646,28 +712,30 @@ def export_to_html(
 """
     )
 
-    items = [
-        {
-            "url": url,
-            "criticality": calculate_criticality(url),
-            "status": "OK",
-        }
-        for url in variations
-    ]
+    validated = bool(results)
+    items = []
+    for url in variations:
+        r = _result_for(results, url)
+        secrets = r.get("secrets", [])
+        items.append(
+            {
+                "url": url,
+                "criticality": calculate_criticality(url, secrets),
+                "status": r.get("status_code") or r.get("status") or "N/A",
+                "secrets": secrets,
+            }
+        )
 
-    if validate:
-        for item in items:
-            result = validate_url(item["url"])
-            item["status"] = result["status"]
-
+    secret_count = sum(1 for it in items if it["secrets"])
     html = template.render(
         total=len(items),
         avg_criticality=int(
-            sum(item["criticality"] for item in items) / len(items)
+            sum(it["criticality"] for it in items) / len(items)
         )
         if items
         else 0,
-        validation_status="Enabled" if validate else "Disabled",
+        validation_status="Enabled" if validated else "Disabled",
+        secret_count=secret_count,
         items=items,
     )
 
@@ -675,21 +743,79 @@ def export_to_html(
         f.write(html)
 
 
+def _domains_for_discovery(args, urls: List[str]) -> List[str]:
+    """Domains to query against archive indexes (explicit --cc-domain or seeds)."""
+    if args.cc_domain:
+        return [args.cc_domain]
+    domains = []
+    for u in urls:
+        netloc = urlparse(u).netloc
+        if netloc and netloc not in domains:
+            domains.append(netloc)
+    return domains
+
+
 def main() -> None:
     """Main entry point."""
     args = parse_args()
 
+    # Optional external config (paths / patterns / keys / extensions / secrets).
+    custom_paths = args.paths_list
+    custom_keys = args.keys_list
+    custom_patterns = args.patterns_list
+    custom_extensions = None
+    if args.config:
+        cfg = load_config(args.config)
+        custom_paths = custom_paths or cfg.get("paths")
+        custom_keys = custom_keys or cfg.get("keys")
+        custom_patterns = custom_patterns or cfg.get("patterns")
+        custom_extensions = cfg.get("extensions")
+        if cfg.get("secret_patterns"):
+            detection.add_patterns(
+                cfg.get("secret_patterns"), cfg.get("secret_weights")
+            )
+
+    # Wordlist overrides path sources.
+    if args.wordlist:
+        custom_paths = discovery.load_wordlist(args.wordlist)
+
     # Read input URLs
     urls = read_urls(args.input)
 
-    # Optionally fetch from Common Crawl
-    if args.common_crawl and args.cc_domain:
-        cc_urls = fetch_common_crawl_urls(
-            args.cc_domain, date=args.cc_date
-        )
-        urls.extend(cc_urls)
+    # --- Découverte réelle (robots, sitemap, JS, archives) ---
+    discovered: List[str] = []
+    ua = args.user_agent
+    if args.discover or args.extract_js:
+        for base in list(urls):
+            if args.discover:
+                paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
+                discovered.extend(paths)
+                for sm in sitemaps:
+                    discovered.extend(
+                        discovery.fetch_sitemap_urls(sm, user_agent=ua)
+                    )
+                discovered.extend(
+                    discovery.fetch_sitemap_urls(
+                        base.rstrip("/") + "/sitemap.xml", user_agent=ua
+                    )
+                )
+            if args.extract_js:
+                discovered.extend(discovery.extract_js_endpoints(base, user_agent=ua))
 
-    # Generate variations
+    if args.common_crawl or args.wayback:
+        for domain in _domains_for_discovery(args, urls):
+            if args.common_crawl:
+                discovered.extend(
+                    discovery.fetch_common_crawl_urls(
+                        domain, date=args.cc_date, user_agent=ua
+                    )
+                )
+            if args.wayback:
+                discovered.extend(
+                    discovery.fetch_wayback_urls(domain, user_agent=ua)
+                )
+
+    # Generate variations from the seed URLs.
     variations = generate_all_variations(
         urls,
         paths=args.paths,
@@ -700,11 +826,16 @@ def main() -> None:
         api_key=args.api_key,
         extended=args.extended,
         extensions=args.extensions,
-        custom_paths=args.paths_list,
-        custom_keys=args.keys_list,
-        custom_patterns=args.patterns_list,
+        custom_paths=custom_paths,
+        custom_keys=custom_keys,
+        custom_patterns=custom_patterns,
+        custom_extensions=custom_extensions,
         patterns_config=args.patterns_config,
     )
+
+    # Merge discovered real URLs in as-is.
+    if discovered:
+        variations = sorted(set(variations) | set(discovered))
 
     # Apply filtering
     if args.filter_type:
@@ -714,22 +845,38 @@ def main() -> None:
     if args.deduplicate:
         variations = deduplicate_urls(variations)
 
+    # --- Validation active / scan de secrets (concurrent) ---
+    results = None
+    if args.validate or args.scan_secrets:
+        results = validation.validate_urls(
+            variations,
+            timeout=args.validate_timeout,
+            threads=args.threads,
+            delay=args.delay,
+            user_agent=args.user_agent,
+            scan_secrets=args.scan_secrets,
+            verify_tls=not args.no_verify_tls,
+        )
+
     # Export results
     output_path = Path(args.output)
     if output_path.suffix == ".tsv":
-        export_to_tsv(variations, args.output)
+        export_to_tsv(variations, args.output, results=results)
     elif output_path.suffix == ".json":
-        export_to_json(variations, args.output)
+        export_to_json(variations, args.output, results=results)
     elif output_path.suffix == ".ndjson":
-        export_to_ndjson(variations, args.output)
+        export_to_ndjson(variations, args.output, results=results)
     elif output_path.suffix == ".html":
-        export_to_html(
-            variations, args.output, validate=args.validate
-        )
+        export_to_html(variations, args.output, results=results)
     else:
         export_to_txt(variations, args.output)
 
-    print(f"Generated {len(variations)} URLs to {args.output}")
+    msg = f"Generated {len(variations)} URLs to {args.output}"
+    if results:
+        n_secrets = sum(1 for r in results.values() if r.get("secrets"))
+        if args.scan_secrets:
+            msg += f" | {n_secrets} URL(s) with exposed secrets"
+    print(msg)
 
 
 if __name__ == "__main__":

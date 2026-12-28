@@ -23,7 +23,7 @@ python generate_urls.py -i urls.txt -o output.txt
 Le fichier d'entrée contient une URL par ligne ; les lignes vides et celles
 commençant par `#` sont ignorées (voir `example/urls.txt`).
 
-### Options principales
+### Génération
 
 | Option | Effet |
 | --- | --- |
@@ -37,15 +37,46 @@ commençant par `#` sont ignorées (voir `example/urls.txt`).
 | `--extensions` | Variantes d'extensions de fichiers |
 | `--extended` | Active toutes les générations |
 | `--depth N` | Profondeur de génération des chemins (défaut : 2) |
-| `--validate` | Validation HTTP active des URL générées |
+| `--wordlist FILE` | Charge les chemins depuis une wordlist (type SecLists) au lieu des chemins par défaut |
+| `--config FILE` | Config YAML/JSON : `paths`, `patterns`, `keys`, `extensions`, `secret_patterns`, `secret_weights` |
 | `--deduplicate` | Déduplication normalisée des URL |
-| `--common-crawl --cc-domain DOMAIN` | Enrichit via l'index Common Crawl |
+
+### Découverte réelle
+
+| Option | Effet |
+| --- | --- |
+| `--discover` | Analyse `robots.txt` et `sitemap.xml` de chaque URL de base pour extraire de vrais chemins |
+| `--extract-js` | Télécharge les fichiers JS liés à chaque page et en extrait les endpoints |
+| `--common-crawl` | Enrichit via l'index Common Crawl |
+| `--wayback` | Enrichit via la Wayback Machine |
+| `--cc-domain DOMAIN` | Domaine cible pour Common Crawl / Wayback (sinon déduit des URL d'entrée) |
+
+### Validation & scan de secrets
+
+| Option | Effet |
+| --- | --- |
+| `--validate` | Validation HTTP active (concurrente) des URL générées |
+| `--scan-secrets` | Scanne le corps des réponses à la recherche de secrets exposés (implique la validation) |
+| `--threads N` | Nombre de workers concurrents (défaut : 10) |
+| `--delay S` | Délai (s) entre requêtes par worker (limitation de débit) |
+| `--user-agent UA` | User-Agent personnalisé |
+| `--no-verify-tls` | Désactive la vérification du certificat TLS |
+
+Secrets détectés : Stripe, AWS, GitHub, OpenAI, Google, Slack, SendGrid, Mailgun,
+Twilio, clés privées, JWT, identifiants SMTP, plus des patterns maison via `--config`.
+Les secrets trouvés sont affichés masqués (jamais en clair) et font monter la criticité.
 
 ### Exemples
 
 ```bash
+# Génération simple
 python generate_urls.py -i urls.txt --paths --keys --extensions -o output.tsv
-python generate_urls.py -i urls.txt --extended --depth 3 -o results.json
+
+# Découverte réelle + scan de secrets concurrent
+python generate_urls.py -i urls.txt --discover --extract-js --scan-secrets --threads 20 -o report.html
+
+# Wordlist + archives
+python generate_urls.py -i urls.txt --wordlist seclists/paths.txt --wayback --cc-domain example.com -o out.json
 ```
 
 ## Avertissement

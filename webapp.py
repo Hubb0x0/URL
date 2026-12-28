@@ -164,7 +164,7 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "user_agent": validation.DEFAULT_USER_AGENT,
         "verify_tls": True,
         "async_mode": bool(data.get("async_mode")),
-        "async_concurrency": 100,
+        "async_concurrency": int(data.get("async_concurrency") or 100),
         "rank": True,
     }
 
@@ -343,6 +343,8 @@ input.filter{max-width:240px;margin-bottom:8px}
       <input type="number" id="threads" value="10" placeholder="threads">
       <input type="number" id="timeout" value="6" placeholder="timeout s">
     </div>
+    <label class="chk"><input type="checkbox" id="async_mode" checked> validation rapide (async) — ~10× plus vite sur gros volumes</label>
+    <p class="hint">concurrence async <input type="number" id="async_concurrency" value="100" style="width:70px;display:inline"></p>
     </details>
 
     <button id="go" onclick="launch()">Lancer</button>
@@ -385,6 +387,7 @@ function applyProfile(p){
   ['katana','crawl','common_crawl','wayback','discover','extract_js','crt_sh',
    'smtp','extensions','api_key'].forEach(i=>setChk(i,full));
   setChk('paths',true); setChk('validate',true);
+  setChk('async_mode',true);  // validation async ON dans Rapide ET Complet
   document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';
   document.getElementById('depth').value = 1;  // pas de pagination /page/N par défaut
 }
@@ -393,7 +396,7 @@ async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
-    'depth','validate','threads','timeout'];
+    'depth','validate','threads','timeout','async_mode','async_concurrency'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
   setStatus('Lancement…');

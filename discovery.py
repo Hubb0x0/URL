@@ -39,6 +39,28 @@ def load_wordlist(path: str) -> List[str]:
     return paths
 
 
+def load_tranco(path: str, top_n: int = 0) -> List[str]:
+    """
+    Charge des domaines depuis une liste Tranco (CSV « rang,domaine ») et les
+    renvoie en URL https://. `top_n` > 0 limite aux N premiers rangs.
+
+    Télécharger la liste sur https://tranco-list.eu/ (fichier .csv).
+    """
+    urls: List[str] = []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for i, line in enumerate(f):
+            if top_n and i >= top_n:
+                break
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            # Format « rang,domaine » ; tolère une colonne unique (domaine seul).
+            domain = line.split(",")[-1].strip()
+            if domain:
+                urls.append(f"https://{domain}")
+    return urls
+
+
 def fetch_robots_paths(
     base_url: str, timeout: int = 5, user_agent: str = DEFAULT_USER_AGENT
 ) -> Tuple[List[str], List[str]]:

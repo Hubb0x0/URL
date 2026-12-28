@@ -1,9 +1,9 @@
 # config/default.yaml - Config par défaut, prête à l'emploi.
 #
-#   python generate_urls.py -i urls.txt --config config/default.yaml --extended --scan-secrets -o report.html
+#   python generate_urls.py -i urls.txt --config config/default.yaml --extended -o urls.json
 #
-# Ce fichier sert aussi de --patterns-config (clé `patterns`).
-# Les regex sont en guillemets simples (YAML) pour préserver les backslashes.
+# Sert aussi de --patterns-config (clé `patterns`). Surcharge les chemins,
+# patterns d'endpoints, clés et extensions utilisés par la génération.
 
 # --- Chemins (si --paths sans --wordlist et custom) ---
 paths:
@@ -78,34 +78,3 @@ extensions:
   - .conf
   - .ini
 
-# --- Patterns de secrets supplémentaires (étendent ceux de detection.py) ---
-secret_patterns:
-  gitlab_pat: 'glpat-[0-9A-Za-z_\-]{20}'
-  npm_token: 'npm_[0-9A-Za-z]{36}'
-  digitalocean_pat: 'dop_v1_[0-9a-f]{64}'
-  square_access_token: 'sq0atp-[0-9A-Za-z_\-]{22}'
-  square_oauth_secret: 'sq0csp-[0-9A-Za-z_\-]{43}'
-  shopify_access_token: 'shpat_[0-9a-fA-F]{32}'
-  shopify_shared_secret: 'shpss_[0-9a-fA-F]{32}'
-  facebook_access_token: 'EAACEdEose0cBA[0-9A-Za-z]+'
-  firebase_db_url: '[a-z0-9.-]+\.firebaseio\.com'
-  postman_api_key: 'PMAK-[0-9a-fA-F]{24}-[0-9a-fA-F]{34}'
-  gcp_service_account: '"type":\s*"service_account"'
-  paypal_braintree_token: 'access_token\$production\$[0-9a-z]{16}\$[0-9a-f]{32}'
-  bearer_token: 'Bearer\s+[A-Za-z0-9_\-\.=]{20,}'
-
-# --- Poids de criticité des patterns ci-dessus (0-100 partiel) ---
-secret_weights:
-  gitlab_pat: 45
-  npm_token: 40
-  digitalocean_pat: 45
-  square_access_token: 40
-  square_oauth_secret: 40
-  shopify_access_token: 40
-  shopify_shared_secret: 40
-  facebook_access_token: 35
-  firebase_db_url: 25
-  postman_api_key: 35
-  gcp_service_account: 40
-  paypal_braintree_token: 50
-  bearer_token: 20

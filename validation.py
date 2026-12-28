@@ -1,12 +1,12 @@
 """
-validation.py - Validation HTTP des URL générées.
+validation.py - Vérification de vivacité (liveness) des URL générées.
 
-- requests.Session par thread + pooling de connexions + retry/backoff
-- scan du corps ET des en-têtes ET de la chaîne de redirection
-- backend concurrent par threads (défaut) ou asynchrone (aiohttp, optionnel)
+But : filtrer/annoter la liste produite par le générateur (statut HTTP, URL
+finale après redirection). La DÉTECTION de secrets n'est PAS ici : c'est le rôle
+de clearkey. On garde juste un check HTTP concurrent, robuste et rapide.
 
-La vérification des secrets (verification.py) est appliquée séparément par
-l'appelant, afin de rester indépendante du backend.
+- requests.Session par thread + pooling + retry/backoff
+- backends : threads (défaut), streaming (générateur), ou async (aiohttp optionnel)
 """
 
 import threading
@@ -21,10 +21,7 @@ try:
 except ImportError:  # pragma: no cover
     Retry = None
 
-from detection import scan_text
-
-DEFAULT_USER_AGENT = "url-generator/1.0 (+security-recon)"
-_MAX_BODY_BYTES = 1_000_000
+DEFAULT_USER_AGENT = "url-generator/1.0 (+recon)"
 
 _local = threading.local()
 
@@ -40,7 +37,7 @@ def _session(pool: int = 10, retries: int = 2) -> requests.Session:
                 total=retries,
                 backoff_factor=0.3,
                 status_forcelist=[429, 500, 502, 503, 504],
-                allowed_methods=["GET"],
+                allowed_methods=["GET", "HEAD"],
             )
         adapter = HTTPAdapter(**kwargs)
         sess.mount("http://", adapter)
@@ -49,23 +46,16 @@ def _session(pool: int = 10, retries: int = 2) -> requests.Session:
     return sess
 
 
-def _headers_text(headers) -> str:
-    return "\n".join(f"{k}: {v}" for k, v in headers.items())
-
-
 def validate_url(
     url: str,
     timeout: int = 5,
     user_agent: str = DEFAULT_USER_AGENT,
-    scan_secrets: bool = False,
     verify_tls: bool = True,
-    entropy: bool = False,
-    min_confidence: str = "low",
-    include_raw: bool = False,
+    method: str = "GET",
     pool: int = 10,
     retries: int = 2,
 ) -> Dict[str, Any]:
-    """Valide une URL ; scanne corps + en-têtes + redirections pour des secrets."""
+    """Vérifie qu'une URL répond ; renvoie statut, URL finale, redirection."""
     result: Dict[str, Any] = {
         "url": url,
         "status": "pending",
@@ -74,12 +64,12 @@ def validate_url(
         "valid": False,
         "final_url": None,
         "redirected": False,
-        "secrets": [],
     }
     headers = {"User-Agent": user_agent} if user_agent else {}
     try:
-        resp = _session(pool, retries).get(
-            url, timeout=timeout, headers=headers, verify=verify_tls, allow_redirects=True
+        resp = _session(pool, retries).request(
+            method, url, timeout=timeout, headers=headers,
+            verify=verify_tls, allow_redirects=True,
         )
         result["status"] = "success"
         result["status_code"] = resp.status_code
@@ -87,18 +77,6 @@ def validate_url(
         result["valid"] = resp.status_code < 400
         result["final_url"] = resp.url
         result["redirected"] = len(resp.history) > 0
-        if scan_secrets:
-            parts = [_headers_text(resp.headers)]
-            for h in resp.history:
-                parts.append(_headers_text(h.headers))
-            if resp.text:
-                parts.append(resp.text[:_MAX_BODY_BYTES])
-            result["secrets"] = scan_text(
-                "\n".join(parts),
-                entropy=entropy,
-                min_confidence=min_confidence,
-                include_raw=include_raw,
-            )
     except requests.exceptions.RequestException as e:
         result["status"] = "error"
         result["error"] = str(e)
@@ -111,32 +89,13 @@ def validate_urls(
     threads: int = 10,
     delay: float = 0.0,
     user_agent: str = DEFAULT_USER_AGENT,
-    scan_secrets: bool = False,
     verify_tls: bool = True,
-    entropy: bool = False,
-    min_confidence: str = "low",
-    include_raw: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Validation concurrente par threads. Renvoie {url -> résultat}."""
-    import time
-
-    results: Dict[str, Dict[str, Any]] = {}
-    threads = max(1, threads)
-
-    def worker(u: str) -> Dict[str, Any]:
-        if delay > 0:
-            time.sleep(delay)
-        return validate_url(
-            u, timeout, user_agent, scan_secrets, verify_tls,
-            entropy, min_confidence, include_raw, pool=threads,
-        )
-
-    with ThreadPoolExecutor(max_workers=threads) as executor:
-        futures = {executor.submit(worker, u): u for u in urls}
-        for future in as_completed(futures):
-            res = future.result()
-            results[res["url"]] = res
-    return results
+    return {r["url"]: r for r in validate_urls_iter(
+        urls, timeout=timeout, threads=threads, delay=delay,
+        user_agent=user_agent, verify_tls=verify_tls,
+    )}
 
 
 def validate_urls_iter(
@@ -145,11 +104,7 @@ def validate_urls_iter(
     threads: int = 10,
     delay: float = 0.0,
     user_agent: str = DEFAULT_USER_AGENT,
-    scan_secrets: bool = False,
     verify_tls: bool = True,
-    entropy: bool = False,
-    min_confidence: str = "low",
-    include_raw: bool = False,
 ):
     """Comme validate_urls mais yield chaque résultat dès qu'il est prêt (streaming)."""
     import time
@@ -159,10 +114,7 @@ def validate_urls_iter(
     def worker(u: str) -> Dict[str, Any]:
         if delay > 0:
             time.sleep(delay)
-        return validate_url(
-            u, timeout, user_agent, scan_secrets, verify_tls,
-            entropy, min_confidence, include_raw, pool=threads,
-        )
+        return validate_url(u, timeout, user_agent, verify_tls, pool=threads)
 
     with ThreadPoolExecutor(max_workers=threads) as executor:
         futures = {executor.submit(worker, u): u for u in urls}
@@ -183,11 +135,7 @@ def validate_urls_async(
     timeout: int = 5,
     concurrency: int = 100,
     user_agent: str = DEFAULT_USER_AGENT,
-    scan_secrets: bool = False,
     verify_tls: bool = True,
-    entropy: bool = False,
-    min_confidence: str = "low",
-    include_raw: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Validation asynchrone (aiohttp) : passe à l'échelle de milliers d'URL."""
     import asyncio
@@ -199,7 +147,7 @@ def validate_urls_async(
         result = {
             "url": url, "status": "pending", "status_code": None,
             "elapsed_ms": None, "valid": False, "final_url": None,
-            "redirected": False, "secrets": [],
+            "redirected": False,
         }
         async with sem:
             try:
@@ -207,22 +155,13 @@ def validate_urls_async(
                     url, timeout=aiohttp.ClientTimeout(total=timeout),
                     ssl=verify_tls, allow_redirects=True,
                 ) as resp:
-                    body = (await resp.text(errors="ignore"))[:_MAX_BODY_BYTES]
+                    await resp.read()
                     result["status"] = "success"
                     result["status_code"] = resp.status
                     result["valid"] = resp.status < 400
                     result["final_url"] = str(resp.url)
                     result["redirected"] = len(resp.history) > 0
-                    if scan_secrets:
-                        parts = [_headers_text(resp.headers)]
-                        for h in resp.history:
-                            parts.append(_headers_text(h.headers))
-                        parts.append(body)
-                        result["secrets"] = scan_text(
-                            "\n".join(parts), entropy=entropy,
-                            min_confidence=min_confidence, include_raw=include_raw,
-                        )
-            except Exception as e:  # réseau/timeout/décodage
+            except Exception as e:
                 result["status"] = "error"
                 result["error"] = str(e)
         return result

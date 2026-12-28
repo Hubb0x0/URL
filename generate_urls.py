@@ -16,10 +16,9 @@ from urllib.parse import urlparse
 import requests
 from jinja2 import Template
 
-import detection
 import discovery
 import validation
-import verification
+import katana
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -99,7 +98,7 @@ Examples:
         "-i",
         "--input",
         type=str,
-        required=True,
+        default=None,
         help="Input file containing URLs (one per line, supports comments with #)",
     )
     parser.add_argument(
@@ -244,15 +243,41 @@ Examples:
         "--config",
         type=str,
         default=None,
-        help="YAML/JSON config: paths, patterns, keys, extensions, secret_patterns, secret_weights",
+        help="YAML/JSON config: paths, patterns, keys, extensions",
     )
 
-    # --- Validation / scan de secrets ---
+    # --- Sources de seeds / crawl actif ---
     parser.add_argument(
-        "--scan-secrets",
-        action="store_true",
-        help="During validation, scan response bodies for exposed secrets (implies --validate)",
+        "--tranco",
+        type=str,
+        default=None,
+        help="Tranco list file (CSV 'rank,domain') used as seed domains",
     )
+    parser.add_argument(
+        "--tranco-top",
+        type=int,
+        default=0,
+        help="Limit the Tranco list to the top N ranks (0 = all)",
+    )
+    parser.add_argument(
+        "--katana",
+        action="store_true",
+        help="Run the external 'katana' crawler on the seeds for deep/specific-path URLs",
+    )
+    parser.add_argument(
+        "--katana-depth",
+        type=int,
+        default=2,
+        help="katana crawl depth (default: 2)",
+    )
+    parser.add_argument(
+        "--katana-bin",
+        type=str,
+        default="katana",
+        help="Path to the katana binary (default: katana in PATH)",
+    )
+
+    # --- Validation de vivacité (liveness) ---
     parser.add_argument(
         "--threads",
         type=int,
@@ -275,23 +300,6 @@ Examples:
         "--no-verify-tls",
         action="store_true",
         help="Disable TLS certificate verification during validation",
-    )
-    parser.add_argument(
-        "--entropy",
-        action="store_true",
-        help="Also flag high-entropy strings (catches secrets with no known format)",
-    )
-    parser.add_argument(
-        "--min-confidence",
-        type=str,
-        choices=["low", "medium", "high"],
-        default="low",
-        help="Minimum confidence for reported secrets (default: low)",
-    )
-    parser.add_argument(
-        "--verify-secrets",
-        action="store_true",
-        help="Verify found secrets against provider identity APIs (sends the secret; authorized assets only)",
     )
     parser.add_argument(
         "--async",
@@ -334,7 +342,7 @@ Examples:
 
 
 def load_config(config_path: str) -> Dict[str, Any]:
-    """Load a broad YAML/JSON config (paths, patterns, keys, secret_patterns, ...)."""
+    """Load a broad YAML/JSON config (paths, patterns, keys, extensions)."""
     path = Path(config_path)
     content = path.read_text(encoding="utf-8")
     if path.suffix in (".yaml", ".yml"):
@@ -502,11 +510,8 @@ def generate_extension_variations(
     return variations
 
 
-def calculate_criticality(url: str, secrets: List[Dict[str, Any]] = None) -> int:
-    """Calculate criticality score (0–100) for a URL.
-
-    If `secrets` (confirmed live findings) are provided, they dominate the score.
-    """
+def calculate_criticality(url: str) -> int:
+    """Calculate a coarse priority score (0–100) from the URL shape alone."""
     score = 0
     url_lower = url.lower()
 
@@ -529,10 +534,6 @@ def calculate_criticality(url: str, secrets: List[Dict[str, Any]] = None) -> int
     for ext_type, weight in CRITICALITY_WEIGHTS["extension"].items():
         if ext_type in url_lower:
             score += weight
-
-    # Confirmed secrets dominate (from active validation scan).
-    if secrets:
-        score += detection.secret_score(secrets)
 
     # Cap at 100
     return min(score, 100)
@@ -651,48 +652,34 @@ def _result_for(results: Dict[str, Any], url: str) -> Dict[str, Any]:
     return (results or {}).get(url, {}) or {}
 
 
-def _clean_secrets(secrets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Strip internal keys (e.g. _raw) so a raw secret is never exported."""
-    return [
-        {k: v for k, v in s.items() if not k.startswith("_")}
-        for s in (secrets or [])
-    ]
-
-
 def export_to_tsv(
     variations: List[str], output_path: str, results: Dict[str, Any] = None
 ) -> None:
     """Export variations to a TSV file with metadata."""
     with open(output_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, delimiter="\t")
-        writer.writerow(
-            ["URL", "Type", "Criticality", "Status", "Secrets", "Source"]
-        )
+        writer.writerow(["URL", "Type", "Criticality", "Status", "Final URL"])
         for url in variations:
             r = _result_for(results, url)
-            secrets = r.get("secrets", [])
             writer.writerow(
                 [
                     url,
                     _classify(url),
-                    calculate_criticality(url, secrets),
+                    calculate_criticality(url),
                     r.get("status_code") or r.get("status") or "N/A",
-                    len(secrets),
-                    "generate_urls",
+                    r.get("final_url") or "",
                 ]
             )
 
 
 def _json_entry(url: str, results: Dict[str, Any]) -> Dict[str, Any]:
     r = _result_for(results, url)
-    secrets = r.get("secrets", [])
-    entry = {"url": url, "criticality": calculate_criticality(url, secrets)}
+    entry = {"url": url, "criticality": calculate_criticality(url)}
     if r:
         entry["status_code"] = r.get("status_code")
         entry["valid"] = r.get("valid")
         if r.get("redirected"):
             entry["final_url"] = r.get("final_url")
-        entry["secrets"] = _clean_secrets(secrets)
     return entry
 
 
@@ -717,7 +704,7 @@ def export_to_ndjson(
 def export_to_html(
     variations: List[str], output_path: str, results: Dict[str, Any] = None
 ) -> None:
-    """Export variations to an HTML report (with validation/secret findings)."""
+    """Export variations to an HTML report of the generated URL list."""
     template = Template(
         """
 <!DOCTYPE html>
@@ -734,7 +721,6 @@ def export_to_html(
         .high { color: #f0ad4e; }
         .medium { color: #5bc0de; }
         .low { color: #5cb85c; }
-        .secret { color: #d9534f; font-family: monospace; }
         .summary { margin-bottom: 2rem; }
         .summary div { margin: 0.5rem 0; }
     </style>
@@ -745,7 +731,6 @@ def export_to_html(
         <div>Total URLs: {{ total }}</div>
         <div>Average Criticality: {{ avg_criticality }}</div>
         <div>Validation: {{ validation_status }}</div>
-        <div>URLs with exposed secrets: {{ secret_count }}</div>
     </div>
     <table>
         <thead>
@@ -753,7 +738,7 @@ def export_to_html(
                 <th>URL</th>
                 <th>Criticality</th>
                 <th>Status</th>
-                <th>Secrets</th>
+                <th>Final URL</th>
             </tr>
         </thead>
         <tbody>
@@ -762,11 +747,7 @@ def export_to_html(
                 <td>{{ item.url }}</td>
                 <td>{{ item.criticality }}</td>
                 <td>{{ item.status }}</td>
-                <td class="secret">
-                    {%- for s in item.secrets -%}
-                    {{ s.type }} ({{ s.sample }}{% if s.verified %}, {{ s.verified }}{% endif %}){% if not loop.last %}, {% endif %}
-                    {%- endfor -%}
-                </td>
+                <td>{{ item.final_url }}</td>
             </tr>
             {% endfor %}
         </tbody>
@@ -780,17 +761,15 @@ def export_to_html(
     items = []
     for url in variations:
         r = _result_for(results, url)
-        secrets = r.get("secrets", [])
         items.append(
             {
                 "url": url,
-                "criticality": calculate_criticality(url, secrets),
+                "criticality": calculate_criticality(url),
                 "status": r.get("status_code") or r.get("status") or "N/A",
-                "secrets": _clean_secrets(secrets),
+                "final_url": r.get("final_url") if r.get("redirected") else "",
             }
         )
 
-    secret_count = sum(1 for it in items if it["secrets"])
     html = template.render(
         total=len(items),
         avg_criticality=int(
@@ -799,7 +778,6 @@ def export_to_html(
         if items
         else 0,
         validation_status="Enabled" if validated else "Disabled",
-        secret_count=secret_count,
         items=items,
     )
 
@@ -823,7 +801,7 @@ def main() -> None:
     """Main entry point."""
     args = parse_args()
 
-    # Optional external config (paths / patterns / keys / extensions / secrets).
+    # Optional external config (paths / patterns / keys / extensions).
     custom_paths = args.paths_list
     custom_keys = args.keys_list
     custom_patterns = args.patterns_list
@@ -834,30 +812,53 @@ def main() -> None:
         custom_keys = custom_keys or cfg.get("keys")
         custom_patterns = custom_patterns or cfg.get("patterns")
         custom_extensions = cfg.get("extensions")
-        if cfg.get("secret_patterns"):
-            detection.add_patterns(
-                cfg.get("secret_patterns"), cfg.get("secret_weights")
-            )
 
     # Wordlist overrides path sources.
     if args.wordlist:
         custom_paths = discovery.load_wordlist(args.wordlist)
 
-    # Read input URLs
-    urls = read_urls(args.input)
+    # --- Seeds : URL d'entrée + Tranco ---
+    urls = read_urls(args.input) if args.input else []
+    if args.tranco:
+        urls = urls + discovery.load_tranco(args.tranco, top_n=args.tranco_top)
+    # dédoublonne les seeds en gardant l'ordre
+    seen, seeds = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            seeds.append(u)
+    urls = seeds
+    if not urls:
+        print("Aucune seed : fournissez -i, et/ou --tranco.")
+        return
 
-    # --- Découverte réelle (robots, sitemap, JS, archives) ---
-    discovered: List[str] = []
     ua = args.user_agent
+    discovered: List[str] = []
+
+    # --- Crawl actif : katana (binaire externe) ---
+    if args.katana:
+        if katana.available(args.katana_bin):
+            discovered.extend(
+                katana.run(
+                    urls,
+                    depth=args.katana_depth,
+                    concurrency=args.threads,
+                    binary=args.katana_bin,
+                )
+            )
+        else:
+            print(f"katana introuvable ('{args.katana_bin}') : étape ignorée. "
+                  "Installez-le avec `go install "
+                  "github.com/projectdiscovery/katana/cmd/katana@latest`.")
+
+    # --- Découverte passive (robots, sitemap, JS, crawl intégré) ---
     if args.discover or args.extract_js or args.crawl:
         for base in list(urls):
             if args.discover:
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
                 discovered.extend(paths)
                 for sm in sitemaps:
-                    discovered.extend(
-                        discovery.fetch_sitemap_urls(sm, user_agent=ua)
-                    )
+                    discovered.extend(discovery.fetch_sitemap_urls(sm, user_agent=ua))
                 discovered.extend(
                     discovery.fetch_sitemap_urls(
                         base.rstrip("/") + "/sitemap.xml", user_agent=ua
@@ -867,14 +868,11 @@ def main() -> None:
                 discovered.extend(discovery.extract_js_endpoints(base, user_agent=ua))
             if args.crawl:
                 discovered.extend(
-                    discovery.crawl(
-                        base,
-                        max_depth=args.crawl_depth,
-                        max_pages=args.max_pages,
-                        user_agent=ua,
-                    )
+                    discovery.crawl(base, max_depth=args.crawl_depth,
+                                    max_pages=args.max_pages, user_agent=ua)
                 )
 
+    # --- Archives : Common Crawl + Wayback ---
     if args.common_crawl or args.wayback:
         for domain in _domains_for_discovery(args, urls):
             if args.common_crawl:
@@ -884,11 +882,9 @@ def main() -> None:
                     )
                 )
             if args.wayback:
-                discovered.extend(
-                    discovery.fetch_wayback_urls(domain, user_agent=ua)
-                )
+                discovered.extend(discovery.fetch_wayback_urls(domain, user_agent=ua))
 
-    # Generate variations from the seed URLs.
+    # --- Génération de variantes (chemins/wordlist, patterns, extensions…) ---
     variations = generate_all_variations(
         urls,
         paths=args.paths,
@@ -906,15 +902,11 @@ def main() -> None:
         patterns_config=args.patterns_config,
     )
 
-    # Merge discovered real URLs in as-is.
-    if discovered:
-        variations = sorted(set(variations) | set(discovered))
+    # Agrège : seeds + URL découvertes + variantes générées.
+    variations = sorted(set(variations) | set(discovered) | set(urls))
 
-    # Apply filtering
     if args.filter_type:
         variations = filter_variations(variations, args.filter_type)
-
-    # Apply deduplication
     if args.deduplicate:
         variations = deduplicate_urls(variations)
 
@@ -926,57 +918,29 @@ def main() -> None:
         if done:
             variations = [u for u in variations if u not in done]
 
-    # --- Validation active / scan de secrets ---
+    # --- Validation de vivacité (optionnelle) ---
     results = None
-    do_validate = args.validate or args.scan_secrets
-    # Le secret brut n'est récupéré que si l'on vérifie (jamais exporté).
-    include_raw = args.scan_secrets and args.verify_secrets
-
-    # Cas streaming : NDJSON + backend threads -> on écrit au fil de l'eau.
     streamed = False
-    if do_validate and output_path.suffix == ".ndjson" and not args.async_mode:
-        results = _validate_stream_ndjson(variations, args, include_raw)
-        streamed = True
-    elif do_validate and args.async_mode:
-        if validation.async_available():
-            results = validation.validate_urls_async(
-                variations,
-                timeout=args.validate_timeout,
-                concurrency=args.async_concurrency,
-                user_agent=args.user_agent,
-                scan_secrets=args.scan_secrets,
-                verify_tls=not args.no_verify_tls,
-                entropy=args.entropy,
-                min_confidence=args.min_confidence,
-                include_raw=include_raw,
-            )
-        else:
-            print("aiohttp absent : bascule sur le backend threads.")
-            args.async_mode = False
-    if do_validate and results is None:
-        results = validation.validate_urls(
-            variations,
-            timeout=args.validate_timeout,
-            threads=args.threads,
-            delay=args.delay,
-            user_agent=args.user_agent,
-            scan_secrets=args.scan_secrets,
-            verify_tls=not args.no_verify_tls,
-            entropy=args.entropy,
-            min_confidence=args.min_confidence,
-            include_raw=include_raw,
-        )
-
-    # --- Vérification des secrets (lecture seule, autorisée explicitement) ---
-    verified_valid = 0
-    if results and args.verify_secrets:
-        for r in results.values():
-            if r.get("secrets"):
-                verified_valid += verification.verify_findings(
-                    r["secrets"], timeout=args.validate_timeout
+    if args.validate:
+        if output_path.suffix == ".ndjson" and not args.async_mode:
+            results = _validate_stream_ndjson(variations, args)
+            streamed = True
+        elif args.async_mode:
+            if validation.async_available():
+                results = validation.validate_urls_async(
+                    variations, timeout=args.validate_timeout,
+                    concurrency=args.async_concurrency, user_agent=args.user_agent,
+                    verify_tls=not args.no_verify_tls,
                 )
+            else:
+                print("aiohttp absent : bascule sur le backend threads.")
+        if args.validate and results is None:
+            results = validation.validate_urls(
+                variations, timeout=args.validate_timeout, threads=args.threads,
+                delay=args.delay, user_agent=args.user_agent,
+                verify_tls=not args.no_verify_tls,
+            )
 
-    # Export results (sauf si déjà streamé en NDJSON)
     if not streamed:
         if output_path.suffix == ".tsv":
             export_to_tsv(variations, args.output, results=results)
@@ -990,11 +954,9 @@ def main() -> None:
             export_to_txt(variations, args.output)
 
     msg = f"Generated {len(variations)} URLs to {args.output}"
-    if results and args.scan_secrets:
-        n_secrets = sum(1 for r in results.values() if r.get("secrets"))
-        msg += f" | {n_secrets} URL(s) with exposed secrets"
-        if args.verify_secrets:
-            msg += f" | {verified_valid} verified live"
+    if results:
+        live = sum(1 for r in results.values() if r.get("valid"))
+        msg += f" | {live} live"
     print(msg)
 
 
@@ -1020,9 +982,7 @@ def _load_done_urls(output_path: Path) -> set:
     return done
 
 
-def _validate_stream_ndjson(
-    variations: List[str], args, include_raw: bool
-) -> Dict[str, Any]:
+def _validate_stream_ndjson(variations: List[str], args) -> Dict[str, Any]:
     """Valide en flux et écrit chaque résultat NDJSON dès qu'il est prêt."""
     results: Dict[str, Any] = {}
     mode = "a" if (args.resume and Path(args.output).exists()) else "w"
@@ -1033,19 +993,10 @@ def _validate_stream_ndjson(
             threads=args.threads,
             delay=args.delay,
             user_agent=args.user_agent,
-            scan_secrets=args.scan_secrets,
             verify_tls=not args.no_verify_tls,
-            entropy=args.entropy,
-            min_confidence=args.min_confidence,
-            include_raw=include_raw,
         ):
             results[res["url"]] = res
-            if args.verify_secrets and res.get("secrets"):
-                verification.verify_findings(
-                    res["secrets"], timeout=args.validate_timeout
-                )
-            entry = _json_entry(res["url"], results)
-            f.write(json.dumps(entry) + "\n")
+            f.write(json.dumps(_json_entry(res["url"], results)) + "\n")
             f.flush()
     return results
 

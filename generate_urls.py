@@ -363,6 +363,11 @@ Examples:
         help="Disable TLS certificate verification during validation",
     )
     parser.add_argument(
+        "--no-calibrate",
+        action="store_true",
+        help="Disable soft-404 calibration (by default, catch-all 200s are filtered out)",
+    )
+    parser.add_argument(
         "--async",
         dest="async_mode",
         action="store_true",
@@ -1122,12 +1127,14 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     if settings.get("validate") and urls:
         if progress:
             progress("validating", len(urls))
+        calibrate = settings.get("calibrate", True)
         if settings.get("async_mode") and validation.async_available():
             results = validation.validate_urls_async(
                 urls, timeout=settings.get("validate_timeout", 5),
                 concurrency=settings.get("async_concurrency", 100),
                 user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
                 verify_tls=settings.get("verify_tls", True),
+                calibrate=calibrate,
             )
         else:
             results = validation.validate_urls(
@@ -1136,6 +1143,7 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
                 delay=settings.get("delay", 0.0),
                 user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
                 verify_tls=settings.get("verify_tls", True),
+                calibrate=calibrate,
             )
     sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
     return {"urls": urls, "results": results, "sites": sites}
@@ -1167,6 +1175,7 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "validate": args.validate, "validate_timeout": args.validate_timeout,
         "threads": args.threads, "delay": args.delay,
         "user_agent": args.user_agent, "verify_tls": not args.no_verify_tls,
+        "calibrate": not args.no_calibrate,
         "async_mode": args.async_mode, "async_concurrency": args.async_concurrency,
         "rank": args.rank_sites,
     }
@@ -1279,6 +1288,7 @@ def _validate_stream_ndjson(variations: List[str], args) -> Dict[str, Any]:
             delay=args.delay,
             user_agent=args.user_agent,
             verify_tls=not args.no_verify_tls,
+            calibrate=not args.no_calibrate,
         ):
             results[res["url"]] = res
             f.write(json.dumps(_json_entry(res["url"], results)) + "\n")

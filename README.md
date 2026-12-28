@@ -109,7 +109,8 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
 | `--delay S` | Délai (s) entre requêtes par worker |
 | `--user-agent UA` | User-Agent personnalisé |
 | `--no-verify-tls` | Désactive la vérification du certificat TLS |
-| `--rank-sites` | Classe les sites par probabilité d'exposition SMTP/clés (chemins indicateurs *live* ; nécessite `--validate`) |
+| `--no-calibrate` | Désactive la calibration soft-404 (par défaut, les 200 des sites catch-all sont filtrés) |
+| `--rank-sites` | Classe les sites par probabilité d'exposition SMTP/clés (chemins indicateurs *réellement exposés* ; nécessite `--validate`) |
 | `--deduplicate` | Déduplication normalisée des URL |
 | `--filter-type T…` | Ne garde que les URL contenant ces types |
 | `--resume` | Ignore les URL déjà présentes dans la sortie existante (`.txt`/`.ndjson`) |
@@ -118,18 +119,29 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
 ### Classement des sites (probabilité d'exposition)
 
 Avec `--validate --rank-sites`, chaque domaine reçoit un score (0–100) d'après
-les **chemins indicateurs qui répondent réellement** : un `.env`, un `.git/config`,
+les **chemins indicateurs réellement exposés** : un `.env`, un `.git/config`,
 `/actuator/env`, un `docker-compose`, une sauvegarde `.sql`… pèsent lourd ; un
 `/admin` en 404 ne compte pas. Les domaines sont triés décroissant, pour viser
 les plus prometteurs d'abord (puis clearkey). Même logique dans l'interface web,
 où les sites les mieux classés remontent en haut.
+
+**Calibration soft-404 (anti faux positifs).** Beaucoup de sites (SPA, pages
+d'erreur custom, WAF) répondent **200 pour tout** : un `/.env` inexistant renvoie
+alors la page d'accueil, et le classement se mettrait à mentir. Avant de tester,
+l'outil sonde un chemin bidon par domaine pour capturer la **réponse par défaut**
+(code + taille + type), et ne compte un chemin comme **vrai hit** que si sa réponse
+en **diffère** nettement — un `.env` en `text/plain` là où le défaut est de l'HTML
+est un signal fort. Résultat : les sites catch-all n'inflationnent plus le score,
+et tu peux utiliser une **grosse wordlist sans perdre en fiabilité**. Activé par
+défaut ; `--no-calibrate` pour revenir au simple `status < 400`.
 
 Avec une sortie `.ndjson` + backend threads, les résultats sont écrits **au fil
 de l'eau** (streaming), ce qui permet les très gros scans et la reprise.
 
 ### Fichiers fournis
 
-- `wordlists/paths.txt` — wordlist de ~270 PATH haute valeur, à passer avec `--wordlist`.
+- `wordlists/paths.txt` — wordlist curée de ~270 PATH haute valeur (défaut rapide, pour beaucoup de domaines).
+- `wordlists/paths-medium.txt` — ~970 PATH orientés fuite de config/SMTP/clés (frameworks, cloud/CI, mail, sauvegardes) ; à passer avec `--wordlist` pour creuser un site. La calibration soft-404 garde le résultat fiable malgré la taille.
 - `config/default.yaml` — chemins, patterns d'endpoints, clés et extensions, à passer avec `--config`.
 - `example/urls.txt` — exemple d'entrée.
 

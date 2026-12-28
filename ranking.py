@@ -64,7 +64,11 @@ def site_scores(results: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
             dom, {"domain": dom, "score": 0, "live": 0, "total": 0, "hits": []}
         )
         s["total"] += 1
-        if not r.get("valid"):
+        # « vrai hit » calibré si disponible, sinon repli sur valid (ancien comportement).
+        hit = r.get("real_hit")
+        if hit is None:
+            hit = r.get("valid")
+        if not hit:
             continue
         s["live"] += 1
         low = url.lower()

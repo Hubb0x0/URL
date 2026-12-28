@@ -66,18 +66,32 @@ Secrets détectés : Stripe, AWS, GitHub, OpenAI, Google, Slack, SendGrid, Mailg
 Twilio, clés privées, JWT, identifiants SMTP, plus des patterns maison via `--config`.
 Les secrets trouvés sont affichés masqués (jamais en clair) et font monter la criticité.
 
+### Fichiers fournis
+
+Le dépôt embarque de quoi être utilisable immédiatement :
+
+- `wordlists/paths.txt` — wordlist de ~270 PATH haute valeur (env/config, VCS, backups, cloud, admin, API, SMTP…), à passer avec `--wordlist`.
+- `config/default.yaml` — config prête à l'emploi : patterns d'endpoints, clés, extensions et patterns de secrets supplémentaires (GitLab, npm, DigitalOcean, Square, Shopify, Firebase, Postman, GCP, PayPal…), à passer avec `--config` (et `--patterns-config`).
+- `example/urls.txt` — exemple d'entrée.
+
 ### Exemples
 
 ```bash
 # Génération simple
 python generate_urls.py -i urls.txt --paths --keys --extensions -o output.tsv
 
-# Découverte réelle + scan de secrets concurrent
-python generate_urls.py -i urls.txt --discover --extract-js --scan-secrets --threads 20 -o report.html
+# Pleine puissance : wordlist + config + découverte + scan de secrets
+python generate_urls.py -i urls.txt \
+    --wordlist wordlists/paths.txt --config config/default.yaml \
+    --paths --keys --discover --extract-js \
+    --scan-secrets --threads 20 -o report.html
 
-# Wordlist + archives
-python generate_urls.py -i urls.txt --wordlist seclists/paths.txt --wayback --cc-domain example.com -o out.json
+# Archives (Wayback + Common Crawl) sur un domaine
+python generate_urls.py -i urls.txt --wayback --common-crawl --cc-domain example.com -o out.json
 ```
+
+> Avec `--config config/default.yaml`, `--patterns` et `--extended` fonctionnent
+> (la config fournit la liste de patterns).
 
 ## Avertissement
 

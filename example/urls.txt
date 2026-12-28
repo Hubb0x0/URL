@@ -1,0 +1,53 @@
+# Example URLs for generate_urls
+# Lines starting with # are comments
+# Blank lines are ignored
+
+# Base URLs
+https://api.example.com
+https://admin.example.com
+https://app.example.com
+
+# URLs with exposed keys (Stripe, AWS, OpenAI, GitHub, SMTP)
+https://api.example.com?stripe_key=sk_live_abc123
+https://api.example.com?aws_key=AKIAIOSFODNN7EXAMPLE
+https://api.example.com?openai_key=sk-proj-xyz789
+https://api.example.com?github_key=ghp_1234567890abcdef
+https://api.example.com?smtp_key=smtp_pass_secret
+
+# URLs with common patterns
+https://api.example.com/users
+https://api.example.com/products
+https://api.example.com/orders
+https://api.example.com/search
+https://api.example.com/graphql
+
+# URLs with extensions
+https://api.example.com/data.json
+https://api.example.com/config.xml
+https://api.example.com/settings.yaml
+https://api.example.com/metrics.csv
+
+# URLs with paths
+https://api.example.com/api/v1
+https://api.example.com/admin/dashboard
+https://api.example.com/auth/login
+
+# URLs with SMTP endpoints
+https://api.example.com/smtp/send
+https://api.example.com/smtp/batch
+https://api.example.com/smtp/templates
+
+# URLs with API key variations
+https://api.example.com?key=API_KEY
+https://api.example.com?token=API_KEY
+https://api.example.com?auth=API_KEY
+
+# URLs for criticality scoring (high criticality examples)
+https://api.example.com/admin/settings?stripe_key=sk_live_abc123
+https://api.example.com/api/v2/users?aws_key=AKIAIOSFODNN7EXAMPLE
+https://api.example.com/graphql?openai_key=sk-proj-xyz789
+
+# URLs for validation testing (active HTTP checks)
+https://api.example.com/health
+https://api.example.com/status
+https://api.example.com/api/v1/health

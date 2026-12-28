@@ -9,16 +9,12 @@ and exporting results to .txt, TSV, JSON, NDJSON, or HTML files.
 import argparse
 import csv
 import json
-import os
-import sys
 from pathlib import Path
-from typing import List, Set, Tuple, Dict, Any, Optional
-from urllib.parse import urlparse, urljoin
+from typing import List, Set, Dict, Any
+from urllib.parse import urlparse
 
 import requests
 from jinja2 import Template
-
-from generators import from_paths, from_keys, from_patterns, extensions
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -76,7 +72,7 @@ DEFAULT_DEPTH = 2
 CRITICALITY_WEIGHTS = {
     "path": {"api": 10, "admin": 15, "auth": 12, "v1": 5, "v2": 5},
     "key": {"stripe": 10, "aws": 12, "openai": 14, "github": 11, "smtp": 8},
-    "exposure": {"key_param": 8, "token_param": 7, "auth_param": 9},
+    "exposure": {"key=": 8, "token=": 7, "auth=": 9, "secret=": 8, "credential=": 7},
     "extension": {"json": 6, "xml": 5, "yaml": 7, "csv": 4},
 }
 
@@ -127,6 +123,11 @@ Examples:
         "--smtp",
         action="store_true",
         help="Include SMTP-related URLs (SMTP servers, ports, TLS/SSL)",
+    )
+    parser.add_argument(
+        "--extensions",
+        action="store_true",
+        help="Generate URLs with common file extensions (.json, .xml, .yaml, etc.)",
     )
     parser.add_argument(
         "--depth",
@@ -446,7 +447,7 @@ def fetch_common_crawl_urls(
         # Fetch latest snapshot
         try:
             resp = requests.get(
-                "https://index.commoncrawl.org/collisions.json"
+                "https://index.commoncrawl.org/collinfo.json"
             )
             snapshots = resp.json()
             date = snapshots[0]["id"]
@@ -477,6 +478,7 @@ def generate_all_variations(
     depth: int = DEFAULT_DEPTH,
     api_key: bool = False,
     extended: bool = False,
+    extensions: bool = False,
     custom_paths: List[str] = None,
     custom_keys: List[str] = None,
     custom_patterns: List[str] = None,
@@ -487,7 +489,7 @@ def generate_all_variations(
 
     if paths or extended:
         path_variations = generate_path_variations(
-            urls, depth=depth, paths=custom_paths or custom_paths
+            urls, depth=depth, paths=custom_paths
         )
         all_variations.update(path_variations)
 
@@ -509,8 +511,9 @@ def generate_all_variations(
         api_key_variations = generate_api_key_variations(urls)
         all_variations.update(api_key_variations)
 
-    ext_variations = generate_extension_variations(urls)
-    all_variations.update(ext_variations)
+    if extensions or extended:
+        ext_variations = generate_extension_variations(urls)
+        all_variations.update(ext_variations)
 
     return sorted(list(all_variations))
 
@@ -696,6 +699,7 @@ def main() -> None:
         depth=args.depth,
         api_key=args.api_key,
         extended=args.extended,
+        extensions=args.extensions,
         custom_paths=args.paths_list,
         custom_keys=args.keys_list,
         custom_patterns=args.patterns_list,

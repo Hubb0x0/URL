@@ -1,7 +1,5 @@
 # Generators package
-from . import from_paths
-from . import from_keys
-from . import from_patterns
-from . import extensions
-
-__all__ = ['from_paths', 'from_keys', 'from_patterns', 'extensions']
+#
+# NOTE: la logique de génération est actuellement inline dans
+# generate_urls.py. Ce package est conservé comme point d'extension
+# pour un futur découpage en modules (from_paths, from_keys, etc.).

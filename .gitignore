@@ -33,3 +33,7 @@ MANIFEST
 # Environnement de dev local
 .venv/
 _smoke/
+
+# Scans enregistrés et logs (générés localement)
+/results/
+/logs/

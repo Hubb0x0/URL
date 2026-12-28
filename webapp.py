@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from pathlib import Path
 from typing import Dict, Any
 
 import generate_urls
@@ -41,6 +42,55 @@ def _prune_jobs() -> None:
             del _JOBS[jid]
 
 
+def _log_error(context: str, exc: BaseException) -> str:
+    """Écrit l'erreur complète (trace) dans logs/erreurs.log pour diagnostic.
+    Renvoie le chemin du log. Ne lève jamais."""
+    import traceback
+    from datetime import datetime as _dt
+    try:
+        d = Path("logs")
+        d.mkdir(parents=True, exist_ok=True)
+        log = d / "erreurs.log"
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"\n===== {_dt.now().isoformat(timespec='seconds')} · {context} =====\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        return str(log)
+    except Exception:
+        return ""
+
+
+def _save_run(rows: list, sites: list) -> str:
+    """Écrit chaque scan sur le disque (results/scan-<horodatage>/) : plus besoin
+    d'exporter à la main. Renvoie le dossier créé. Ne lève jamais."""
+    import csv as _csv
+    import json as _json
+    from datetime import datetime as _dt
+    try:
+        stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
+        d = Path("results") / f"scan-{stamp}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "urls.txt").write_text(
+            "\n".join(r["url"] for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+        with (d / "urls.csv").open("w", newline="", encoding="utf-8") as f:
+            w = _csv.writer(f)
+            w.writerow(["url", "statut", "vivant", "criticite", "url_finale"])
+            for r in rows:
+                w.writerow([r["url"], r.get("status", ""), r.get("valid", ""),
+                            r.get("criticality", ""), r.get("final_url", "")])
+        with (d / "sites.csv").open("w", newline="", encoding="utf-8") as f:
+            w = _csv.writer(f)
+            w.writerow(["domaine", "score", "vivants", "total", "indices"])
+            for s in sites:
+                w.writerow([s.get("domain", ""), s.get("score", ""), s.get("live", ""),
+                            s.get("total", ""), "; ".join(s.get("hits", []) or [])])
+        (d / "scan.json").write_text(_json.dumps(
+            {"genere_le": stamp, "nb_urls": len(rows), "nb_sites": len(sites),
+             "urls": rows, "sites": sites}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return str(d)
+    except Exception:
+        return ""
+
+
 def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
     def progress(stage, count):
         with _LOCK:
@@ -58,13 +108,16 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                 "valid": r.get("valid", None),
                 "final_url": r.get("final_url") if r.get("redirected") else "",
             })
+        saved = _save_run(rows, out["sites"])
         with _LOCK:
             _JOBS[job_id].update(
-                done=True, rows=rows, sites=out["sites"], total=len(rows)
+                done=True, rows=rows, sites=out["sites"], total=len(rows),
+                saved_dir=saved
             )
     except Exception as e:  # ne jamais laisser le job pendre
+        logp = _log_error("scan générateur", e)
         with _LOCK:
-            _JOBS[job_id].update(done=True, error=f"{type(e).__name__}: {e}")
+            _JOBS[job_id].update(done=True, error=f"{type(e).__name__}: {e}", log=logp)
 
 
 def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -357,13 +410,14 @@ const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignor�
   generated:'génération',validating:'validation en cours'};
 async function poll(id){
   let r=await fetch('/status/'+id);let j=await r.json();
-  if(j.error){setStatus('⚠ '+j.error);document.getElementById('go').disabled=false;return;}
+  if(j.error){setStatus('⚠ '+j.error+(j.log?('  •  détails : '+j.log):''));document.getElementById('go').disabled=false;return;}
   if(!j.done){setStatus('… '+(STAGE[j.stage]||j.stage)+(j.count?' ('+j.count+')':''));
     setTimeout(()=>poll(id),500);return;}
   document.getElementById('go').disabled=false;
   DATA.rows=j.rows||[];DATA.sites=j.sites||[];
   const live=DATA.rows.filter(x=>x.valid).length;
-  setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' vivantes.');
+  setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' vivantes.'
+    +(j.saved_dir?('  •  enregistré dans '+j.saved_dir):''));
   document.getElementById('cards').style.display='flex';
   document.getElementById('c-total').textContent=DATA.rows.length;
   document.getElementById('c-live').textContent=live;

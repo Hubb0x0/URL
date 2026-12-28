@@ -55,16 +55,39 @@ commençant par `#` sont ignorées (voir `example/urls.txt`).
 
 | Option | Effet |
 | --- | --- |
-| `--validate` | Validation HTTP active (concurrente) des URL générées |
-| `--scan-secrets` | Scanne le corps des réponses à la recherche de secrets exposés (implique la validation) |
-| `--threads N` | Nombre de workers concurrents (défaut : 10) |
+| `--validate` | Validation HTTP active des URL générées (Session + pooling + retry/backoff, concurrente) |
+| `--scan-secrets` | Scanne le corps, les en-têtes et la chaîne de redirection à la recherche de secrets (implique la validation) |
+| `--entropy` | Signale aussi les chaînes à forte entropie (secrets sans format connu) |
+| `--min-confidence low\|medium\|high` | Seuil de confiance minimal des secrets rapportés (défaut : low) |
+| `--verify-secrets` | Vérifie les secrets trouvés auprès des API d'identité (Stripe, GitHub, OpenAI, SendGrid, Slack, GitLab) |
+| `--threads N` | Workers concurrents, backend threads (défaut : 10) |
+| `--async` / `--async-concurrency N` | Backend asynchrone (aiohttp) pour passer à l'échelle (défaut : 100) |
 | `--delay S` | Délai (s) entre requêtes par worker (limitation de débit) |
 | `--user-agent UA` | User-Agent personnalisé |
 | `--no-verify-tls` | Désactive la vérification du certificat TLS |
 
 Secrets détectés : Stripe, AWS, GitHub, OpenAI, Google, Slack, SendGrid, Mailgun,
-Twilio, clés privées, JWT, identifiants SMTP, plus des patterns maison via `--config`.
-Les secrets trouvés sont affichés masqués (jamais en clair) et font monter la criticité.
+Twilio, clés privées, JWT, identifiants SMTP, numéros de carte (validés par Luhn),
+chaînes à forte entropie, plus des patterns maison via `--config`. Réduction des
+faux positifs (allowlist de placeholders, gate d'entropie, niveau de confiance).
+Les secrets sont affichés **masqués** (jamais en clair, même après vérification)
+et font monter la criticité.
+
+> **Vérification** : `--verify-secrets` envoie le secret trouvé à l'API du
+> fournisseur (appel lecture seule) pour savoir s'il est encore actif. À
+> n'utiliser que sur des actifs dont vous êtes propriétaire ou autorisé à tester.
+
+### Passage à l'échelle
+
+| Option | Effet |
+| --- | --- |
+| `--crawl` | Crawler borné same-origin à partir de chaque URL de base |
+| `--crawl-depth N` | Profondeur max du crawl (défaut : 2) |
+| `--max-pages N` | Pages max récupérées pendant le crawl (défaut : 100) |
+| `--resume` | Ignore les URL déjà présentes dans la sortie existante (`.txt`/`.ndjson`) |
+
+Avec une sortie `.ndjson` et le backend threads, les résultats sont écrits **au
+fil de l'eau** (streaming), ce qui permet les très gros scans et la reprise.
 
 ### Fichiers fournis
 

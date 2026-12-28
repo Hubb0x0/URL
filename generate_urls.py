@@ -19,6 +19,7 @@ from jinja2 import Template
 import detection
 import discovery
 import validation
+import verification
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -274,6 +275,59 @@ Examples:
         "--no-verify-tls",
         action="store_true",
         help="Disable TLS certificate verification during validation",
+    )
+    parser.add_argument(
+        "--entropy",
+        action="store_true",
+        help="Also flag high-entropy strings (catches secrets with no known format)",
+    )
+    parser.add_argument(
+        "--min-confidence",
+        type=str,
+        choices=["low", "medium", "high"],
+        default="low",
+        help="Minimum confidence for reported secrets (default: low)",
+    )
+    parser.add_argument(
+        "--verify-secrets",
+        action="store_true",
+        help="Verify found secrets against provider identity APIs (sends the secret; authorized assets only)",
+    )
+    parser.add_argument(
+        "--async",
+        dest="async_mode",
+        action="store_true",
+        help="Use the asynchronous (aiohttp) validation backend for large scans",
+    )
+    parser.add_argument(
+        "--async-concurrency",
+        type=int,
+        default=100,
+        help="Max concurrent requests for the async backend (default: 100)",
+    )
+
+    # --- Crawler / passage à l'échelle ---
+    parser.add_argument(
+        "--crawl",
+        action="store_true",
+        help="Crawl each base URL (bounded, same-origin) to discover linked URLs",
+    )
+    parser.add_argument(
+        "--crawl-depth",
+        type=int,
+        default=2,
+        help="Max crawl depth (default: 2)",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=100,
+        help="Max pages to fetch while crawling (default: 100)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip URLs already present in the existing output file (.txt/.ndjson)",
     )
 
     return parser.parse_args()
@@ -597,6 +651,14 @@ def _result_for(results: Dict[str, Any], url: str) -> Dict[str, Any]:
     return (results or {}).get(url, {}) or {}
 
 
+def _clean_secrets(secrets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip internal keys (e.g. _raw) so a raw secret is never exported."""
+    return [
+        {k: v for k, v in s.items() if not k.startswith("_")}
+        for s in (secrets or [])
+    ]
+
+
 def export_to_tsv(
     variations: List[str], output_path: str, results: Dict[str, Any] = None
 ) -> None:
@@ -628,7 +690,9 @@ def _json_entry(url: str, results: Dict[str, Any]) -> Dict[str, Any]:
     if r:
         entry["status_code"] = r.get("status_code")
         entry["valid"] = r.get("valid")
-        entry["secrets"] = secrets
+        if r.get("redirected"):
+            entry["final_url"] = r.get("final_url")
+        entry["secrets"] = _clean_secrets(secrets)
     return entry
 
 
@@ -700,7 +764,7 @@ def export_to_html(
                 <td>{{ item.status }}</td>
                 <td class="secret">
                     {%- for s in item.secrets -%}
-                    {{ s.type }} ({{ s.sample }}){% if not loop.last %}, {% endif %}
+                    {{ s.type }} ({{ s.sample }}{% if s.verified %}, {{ s.verified }}{% endif %}){% if not loop.last %}, {% endif %}
                     {%- endfor -%}
                 </td>
             </tr>
@@ -722,7 +786,7 @@ def export_to_html(
                 "url": url,
                 "criticality": calculate_criticality(url, secrets),
                 "status": r.get("status_code") or r.get("status") or "N/A",
-                "secrets": secrets,
+                "secrets": _clean_secrets(secrets),
             }
         )
 
@@ -785,7 +849,7 @@ def main() -> None:
     # --- Découverte réelle (robots, sitemap, JS, archives) ---
     discovered: List[str] = []
     ua = args.user_agent
-    if args.discover or args.extract_js:
+    if args.discover or args.extract_js or args.crawl:
         for base in list(urls):
             if args.discover:
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
@@ -801,6 +865,15 @@ def main() -> None:
                 )
             if args.extract_js:
                 discovered.extend(discovery.extract_js_endpoints(base, user_agent=ua))
+            if args.crawl:
+                discovered.extend(
+                    discovery.crawl(
+                        base,
+                        max_depth=args.crawl_depth,
+                        max_pages=args.max_pages,
+                        user_agent=ua,
+                    )
+                )
 
     if args.common_crawl or args.wayback:
         for domain in _domains_for_discovery(args, urls):
@@ -845,9 +918,42 @@ def main() -> None:
     if args.deduplicate:
         variations = deduplicate_urls(variations)
 
-    # --- Validation active / scan de secrets (concurrent) ---
+    output_path = Path(args.output)
+
+    # --- Reprise : ignore les URL déjà présentes dans la sortie existante ---
+    if args.resume and output_path.exists() and output_path.suffix in (".txt", ".ndjson"):
+        done = _load_done_urls(output_path)
+        if done:
+            variations = [u for u in variations if u not in done]
+
+    # --- Validation active / scan de secrets ---
     results = None
-    if args.validate or args.scan_secrets:
+    do_validate = args.validate or args.scan_secrets
+    # Le secret brut n'est récupéré que si l'on vérifie (jamais exporté).
+    include_raw = args.scan_secrets and args.verify_secrets
+
+    # Cas streaming : NDJSON + backend threads -> on écrit au fil de l'eau.
+    streamed = False
+    if do_validate and output_path.suffix == ".ndjson" and not args.async_mode:
+        results = _validate_stream_ndjson(variations, args, include_raw)
+        streamed = True
+    elif do_validate and args.async_mode:
+        if validation.async_available():
+            results = validation.validate_urls_async(
+                variations,
+                timeout=args.validate_timeout,
+                concurrency=args.async_concurrency,
+                user_agent=args.user_agent,
+                scan_secrets=args.scan_secrets,
+                verify_tls=not args.no_verify_tls,
+                entropy=args.entropy,
+                min_confidence=args.min_confidence,
+                include_raw=include_raw,
+            )
+        else:
+            print("aiohttp absent : bascule sur le backend threads.")
+            args.async_mode = False
+    if do_validate and results is None:
         results = validation.validate_urls(
             variations,
             timeout=args.validate_timeout,
@@ -856,27 +962,92 @@ def main() -> None:
             user_agent=args.user_agent,
             scan_secrets=args.scan_secrets,
             verify_tls=not args.no_verify_tls,
+            entropy=args.entropy,
+            min_confidence=args.min_confidence,
+            include_raw=include_raw,
         )
 
-    # Export results
-    output_path = Path(args.output)
-    if output_path.suffix == ".tsv":
-        export_to_tsv(variations, args.output, results=results)
-    elif output_path.suffix == ".json":
-        export_to_json(variations, args.output, results=results)
-    elif output_path.suffix == ".ndjson":
-        export_to_ndjson(variations, args.output, results=results)
-    elif output_path.suffix == ".html":
-        export_to_html(variations, args.output, results=results)
-    else:
-        export_to_txt(variations, args.output)
+    # --- Vérification des secrets (lecture seule, autorisée explicitement) ---
+    verified_valid = 0
+    if results and args.verify_secrets:
+        for r in results.values():
+            if r.get("secrets"):
+                verified_valid += verification.verify_findings(
+                    r["secrets"], timeout=args.validate_timeout
+                )
+
+    # Export results (sauf si déjà streamé en NDJSON)
+    if not streamed:
+        if output_path.suffix == ".tsv":
+            export_to_tsv(variations, args.output, results=results)
+        elif output_path.suffix == ".json":
+            export_to_json(variations, args.output, results=results)
+        elif output_path.suffix == ".ndjson":
+            export_to_ndjson(variations, args.output, results=results)
+        elif output_path.suffix == ".html":
+            export_to_html(variations, args.output, results=results)
+        else:
+            export_to_txt(variations, args.output)
 
     msg = f"Generated {len(variations)} URLs to {args.output}"
-    if results:
+    if results and args.scan_secrets:
         n_secrets = sum(1 for r in results.values() if r.get("secrets"))
-        if args.scan_secrets:
-            msg += f" | {n_secrets} URL(s) with exposed secrets"
+        msg += f" | {n_secrets} URL(s) with exposed secrets"
+        if args.verify_secrets:
+            msg += f" | {verified_valid} verified live"
     print(msg)
+
+
+def _load_done_urls(output_path: Path) -> set:
+    """Lit les URL déjà traitées dans une sortie .txt / .ndjson (pour --resume)."""
+    done = set()
+    try:
+        with open(output_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if output_path.suffix == ".ndjson":
+                    try:
+                        done.add(json.loads(line).get("url"))
+                    except ValueError:
+                        continue
+                else:
+                    done.add(line)
+    except OSError:
+        pass
+    done.discard(None)
+    return done
+
+
+def _validate_stream_ndjson(
+    variations: List[str], args, include_raw: bool
+) -> Dict[str, Any]:
+    """Valide en flux et écrit chaque résultat NDJSON dès qu'il est prêt."""
+    results: Dict[str, Any] = {}
+    mode = "a" if (args.resume and Path(args.output).exists()) else "w"
+    with open(args.output, mode, encoding="utf-8") as f:
+        for res in validation.validate_urls_iter(
+            variations,
+            timeout=args.validate_timeout,
+            threads=args.threads,
+            delay=args.delay,
+            user_agent=args.user_agent,
+            scan_secrets=args.scan_secrets,
+            verify_tls=not args.no_verify_tls,
+            entropy=args.entropy,
+            min_confidence=args.min_confidence,
+            include_raw=include_raw,
+        ):
+            results[res["url"]] = res
+            if args.verify_secrets and res.get("secrets"):
+                verification.verify_findings(
+                    res["secrets"], timeout=args.validate_timeout
+                )
+            entry = _json_entry(res["url"], results)
+            f.write(json.dumps(entry) + "\n")
+            f.flush()
+    return results
 
 
 if __name__ == "__main__":

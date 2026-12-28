@@ -210,3 +210,53 @@ def extract_js_endpoints(
                 continue
             endpoints.add(urljoin(origin, path))
     return sorted(endpoints)
+
+
+_LINK_RE = re.compile(r"""(?:href|src)\s*=\s*['"]([^'"#]+)['"]""", re.IGNORECASE)
+
+
+def crawl(
+    base_url: str,
+    max_depth: int = 2,
+    max_pages: int = 100,
+    timeout: int = 10,
+    user_agent: str = DEFAULT_USER_AGENT,
+    same_origin: bool = True,
+) -> List[str]:
+    """
+    Crawler borné en largeur (BFS) à partir de `base_url`.
+
+    Suit les liens href/src en restant sur le même domaine (same_origin),
+    jusqu'à max_depth niveaux et max_pages pages. Renvoie les URL découvertes.
+    """
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    seen = {base_url}
+    discovered = set()
+    queue: List[Tuple[str, int]] = [(base_url, 0)]
+    fetched = 0
+
+    while queue and fetched < max_pages:
+        url, depth = queue.pop(0)
+        try:
+            resp = requests.get(url, timeout=timeout, headers=_headers(user_agent))
+        except requests.exceptions.RequestException:
+            continue
+        fetched += 1
+        ctype = resp.headers.get("Content-Type", "")
+        if "html" not in ctype.lower():
+            continue
+        for raw in _LINK_RE.findall(resp.text):
+            if raw.startswith(("mailto:", "tel:", "javascript:", "data:")):
+                continue
+            link = urljoin(url, raw)
+            link = link.split("#", 1)[0]
+            if not link.startswith(("http://", "https://")):
+                continue
+            if same_origin and not link.startswith(origin):
+                continue
+            discovered.add(link)
+            if link not in seen and depth + 1 <= max_depth:
+                seen.add(link)
+                queue.append((link, depth + 1))
+    return sorted(discovered)

@@ -1,10 +1,12 @@
 # URL
 
 **Générateur / agrégateur d'URL** pour la reconnaissance. À partir de seeds
-(tes URL et/ou une liste Tranco), il agrège une liste de cibles en combinant
-plusieurs sources — crawl actif **katana**, archives (Common Crawl, Wayback),
-découverte `robots.txt`/`sitemap.xml`/JS, et génération de variantes par
-wordlist/patterns — puis déduplique et exporte la liste.
+(tes URL et/ou des listes classées : Tranco, DomCop Top 10M, Majestic Million,
+Cisco Umbrella 1M), il agrège une liste de cibles en combinant plusieurs
+sources — crawl actif **katana**, archives (Common Crawl, Wayback),
+**Certificate Transparency (crt.sh)**, découverte `robots.txt`/`sitemap.xml`/JS,
+et génération de variantes par wordlist/patterns — puis déduplique et exporte
+la liste.
 
 > **Division du travail** : URL **produit la liste d'URL**. La détection de
 > secrets exposés est le rôle d'un outil dédié (ex. **clearkey**), à qui l'on
@@ -37,7 +39,8 @@ python generate_urls.py -i urls.txt -o urls.txt          # un URL par ligne
 python generate_urls.py --tranco tranco.csv --tranco-top 1000 -o urls.txt
 ```
 
-Au moins une source de seeds est requise : `-i` (fichier d'URL) et/ou `--tranco`.
+Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
+`--domcop`, `--majestic`, `--umbrella` (ou un `--fetch-*` correspondant).
 
 ### Seeds & crawl actif
 
@@ -46,6 +49,21 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL) et/ou `--tranco`
 | `-i`, `--input FILE` | Fichier d'URL en entrée (une par ligne, `#` = commentaire) |
 | `--tranco FILE` | Liste Tranco (`rang,domaine`) utilisée comme domaines seeds |
 | `--tranco-top N` | Limite la liste Tranco aux N premiers rangs |
+| `--domcop FILE` | DomCop Top 10M (`Rank,Domain,Open Page Rank`), `.csv`/`.csv.zip` |
+| `--majestic FILE` | Majestic Million (`GlobalRank,TldRank,Domain,…`), `.csv` |
+| `--umbrella FILE` | Cisco Umbrella 1M (`rang,domaine`), `.csv`/`.csv.zip` |
+| `--fetch-domcop` / `--fetch-majestic` / `--fetch-umbrella` | Télécharge la liste automatiquement (dans `--fetch-dir`) |
+| `--fetch-dir DIR` | Dossier des listes téléchargées (défaut : `lists`) |
+| `--list-top N` | Limite DomCop/Majestic/Umbrella aux N premiers rangs |
+
+> **Listes classées** : chaque source accepte un **fichier local** déjà
+> téléchargé *et/ou* un **téléchargement automatique** (`--fetch-*`). Formats
+> `.csv`, `.csv.gz`, `.csv.zip` gérés de façon transparente.
+> - **DomCop Top 10M** : CSV gratuit adossé à l'**Open PageRank** — usage libre
+>   **avec attribution** (<https://www.domcop.com/openpagerank/>).
+> - **Majestic Million** : CSV gratuit (<https://majestic.com/reports/majestic-million>).
+> - **Cisco Umbrella 1M** : zip public sur S3. ⚠ Peu/plus mis à jour ces
+>   dernières années — **vérifiez la fraîcheur** avant de vous y fier.
 | `--katana` | Lance le crawler externe **katana** sur les seeds (URL profondes / chemins spécifiques) |
 | `--katana-depth N` | Profondeur de crawl katana (défaut : 2) |
 | `--katana-bin PATH` | Chemin du binaire katana (défaut : `katana` dans le PATH) |
@@ -56,7 +74,8 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL) et/ou `--tranco`
 | --- | --- |
 | `--common-crawl` | Enrichit via l'index Common Crawl |
 | `--wayback` | Enrichit via la Wayback Machine |
-| `--cc-domain DOMAIN` | Domaine cible pour Common Crawl / Wayback (sinon déduit des seeds) |
+| `--crt-sh` | Enrichit via **Certificate Transparency / crt.sh** (sous-domaines/hôtes réels d'un domaine) |
+| `--cc-domain DOMAIN` | Domaine cible pour Common Crawl / Wayback / crt.sh (sinon déduit des seeds) |
 | `--discover` | Analyse `robots.txt` et `sitemap.xml` de chaque seed |
 | `--extract-js` | Télécharge les JS liés et en extrait les endpoints |
 | `--crawl` / `--crawl-depth N` / `--max-pages N` | Crawler intégré borné same-origin (repli si pas de katana) |

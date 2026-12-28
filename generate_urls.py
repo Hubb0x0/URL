@@ -21,6 +21,7 @@ import discovery
 import validation
 import katana
 import ranking
+import sources
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -260,6 +261,59 @@ Examples:
         type=int,
         default=0,
         help="Limit the Tranco list to the top N ranks (0 = all)",
+    )
+
+    # --- Autres listes classées (seeds) : fichier local et/ou téléchargement ---
+    parser.add_argument(
+        "--domcop",
+        type=str,
+        default=None,
+        help="DomCop Top 10M file (CSV/.zip 'Rank,Domain,Open Page Rank') used as seed domains",
+    )
+    parser.add_argument(
+        "--majestic",
+        type=str,
+        default=None,
+        help="Majestic Million file (CSV 'GlobalRank,TldRank,Domain,...') used as seed domains",
+    )
+    parser.add_argument(
+        "--umbrella",
+        type=str,
+        default=None,
+        help="Cisco Umbrella 1M file (CSV/.zip 'rank,domain') used as seed domains",
+    )
+    parser.add_argument(
+        "--fetch-domcop",
+        action="store_true",
+        help="Download the DomCop Top 10M list automatically (into --fetch-dir)",
+    )
+    parser.add_argument(
+        "--fetch-majestic",
+        action="store_true",
+        help="Download the Majestic Million list automatically (into --fetch-dir)",
+    )
+    parser.add_argument(
+        "--fetch-umbrella",
+        action="store_true",
+        help="Download the Cisco Umbrella 1M list automatically (fraicheur a verifier)",
+    )
+    parser.add_argument(
+        "--fetch-dir",
+        type=str,
+        default="lists",
+        help="Directory where auto-downloaded lists are stored (default: lists)",
+    )
+    parser.add_argument(
+        "--list-top",
+        type=int,
+        default=0,
+        help="Limit DomCop/Majestic/Umbrella lists to the top N ranks (0 = all)",
+    )
+    parser.add_argument(
+        "--crt-sh",
+        dest="crt_sh",
+        action="store_true",
+        help="Enrich with real hosts/subdomains from Certificate Transparency (crt.sh)",
     )
     parser.add_argument(
         "--katana",
@@ -610,9 +664,11 @@ def generate_all_variations(
         all_variations.update(key_variations)
 
     if patterns or extended:
-        pattern_variations = generate_pattern_variations(
-            urls, patterns=custom_patterns or load_patterns_config(patterns_config)
-        )
+        pats = custom_patterns
+        if pats is None and patterns_config:
+            pats = load_patterns_config(patterns_config)
+        # pats laissé à None -> generate_pattern_variations applique DEFAULT_PATTERNS.
+        pattern_variations = generate_pattern_variations(urls, patterns=pats)
         all_variations.update(pattern_variations)
 
     if smtp or extended:
@@ -821,6 +877,18 @@ def _domains_from_urls(urls: List[str]) -> List[str]:
     return domains
 
 
+def _registrable(netloc: str) -> str:
+    """Domaine enregistrable approché (2 derniers labels), sans userinfo ni port.
+
+    Heuristique simple : ne connaît pas la liste des suffixes publics, donc un
+    domaine en suffixe à deux niveaux (``exemple.co.uk``) sera réduit à
+    ``co.uk``. Suffisant pour amorcer crt.sh sur les cas courants.
+    """
+    host = (netloc or "").split("@")[-1].split(":")[0].strip().strip(".").lower()
+    labels = host.split(".")
+    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+
+
 def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
     """Construit la liste d'URL agrégée (seeds + katana + passif + variantes).
 
@@ -846,12 +914,34 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
     if g("wordlist"):
         custom_paths = discovery.load_wordlist(g("wordlist"))
 
-    # --- Seeds : URL directes + fichier + Tranco ---
+    ua = g("user_agent") or validation.DEFAULT_USER_AGENT
+
+    # --- Seeds : URL directes + fichier + listes classées ---
     urls = list(g("seed_urls") or [])
     if g("input_file"):
         urls += read_urls(g("input_file"))
     if g("tranco"):
-        urls += discovery.load_tranco(g("tranco"), top_n=g("tranco_top") or 0)
+        urls += sources.load_tranco(g("tranco"), top_n=g("tranco_top") or 0)
+
+    # DomCop / Majestic / Umbrella : fichier local fourni et/ou téléchargement auto.
+    fetch_dir = g("fetch_dir") or "lists"
+    list_top = g("list_top") or 0
+    for name in ("domcop", "majestic", "umbrella"):
+        loader, fetcher = sources.RANKED_SOURCES[name]
+        local = g(name)
+        if g("fetch_" + name) and fetcher is not None:
+            try:
+                local = str(fetcher(fetch_dir, user_agent=ua))
+                note("fetch_" + name, 0)
+            except Exception:
+                note("fetch_" + name + "_failed", 0)
+                local = g(name)  # repli éventuel sur un fichier déjà fourni
+        if local:
+            try:
+                urls += loader(local, top_n=list_top)
+            except (OSError, ValueError, KeyError):
+                note(name + "_unreadable", 0)
+
     seen, seeds = set(), []
     for u in urls:
         if u and u not in seen:
@@ -862,7 +952,6 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
     if not urls:
         return []
 
-    ua = g("user_agent") or validation.DEFAULT_USER_AGENT
     discovered: List[str] = []
 
     if g("katana"):
@@ -892,15 +981,21 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
                     max_pages=g("max_pages") or 100, user_agent=ua)
         note("discover", len(discovered))
 
-    if g("common_crawl") or g("wayback"):
+    if g("common_crawl") or g("wayback") or g("crt_sh"):
         domains = ([g("cc_domain")] if g("cc_domain")
                    else _domains_from_urls(urls))
+        crt_seen = set()
         for domain in domains:
             if g("common_crawl"):
                 discovered += discovery.fetch_common_crawl_urls(
                     domain, date=g("cc_date") or "latest", user_agent=ua)
             if g("wayback"):
                 discovered += discovery.fetch_wayback_urls(domain, user_agent=ua)
+            if g("crt_sh"):
+                base = _registrable(domain)
+                if base and base not in crt_seen:
+                    crt_seen.add(base)
+                    discovered += discovery.fetch_crtsh_hosts(base, user_agent=ua)
         note("archives", len(discovered))
 
     variations = generate_all_variations(
@@ -956,6 +1051,10 @@ def _settings_from_args(args) -> Dict[str, Any]:
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,
+        "domcop": args.domcop, "majestic": args.majestic, "umbrella": args.umbrella,
+        "fetch_domcop": args.fetch_domcop, "fetch_majestic": args.fetch_majestic,
+        "fetch_umbrella": args.fetch_umbrella, "fetch_dir": args.fetch_dir,
+        "list_top": args.list_top, "crt_sh": args.crt_sh,
         "config": args.config, "wordlist": args.wordlist,
         "paths_list": args.paths_list, "keys_list": args.keys_list,
         "patterns_list": args.patterns_list, "patterns_config": args.patterns_config,

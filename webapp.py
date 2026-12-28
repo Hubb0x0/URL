@@ -25,6 +25,20 @@ except ImportError:
 
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _LOCK = threading.Lock()
+_MAX_JOBS = 40  # borne la mémoire : on purge les jobs terminés au-delà
+
+
+def _prune_jobs() -> None:
+    """Supprime les jobs terminés les plus anciens au-delà de _MAX_JOBS.
+
+    À appeler sous _LOCK. Les dicts gardent l'ordre d'insertion, donc on
+    enlève les plus vieux jobs déjà terminés d'abord.
+    """
+    for jid in list(_JOBS):
+        if len(_JOBS) <= _MAX_JOBS:
+            break
+        if _JOBS[jid].get("done"):
+            del _JOBS[jid]
 
 
 def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
@@ -59,6 +73,15 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "seed_urls": seeds,
         "tranco": (data.get("tranco") or "").strip() or None,
         "tranco_top": int(data.get("tranco_top") or 0),
+        "domcop": (data.get("domcop") or "").strip() or None,
+        "majestic": (data.get("majestic") or "").strip() or None,
+        "umbrella": (data.get("umbrella") or "").strip() or None,
+        "fetch_domcop": bool(data.get("fetch_domcop")),
+        "fetch_majestic": bool(data.get("fetch_majestic")),
+        "fetch_umbrella": bool(data.get("fetch_umbrella")),
+        "fetch_dir": "lists",
+        "list_top": int(data.get("list_top") or 0),
+        "crt_sh": bool(data.get("crt_sh")),
         "wordlist": (data.get("wordlist") or "").strip() or None,
         "config": (data.get("config") or "").strip() or None,
         "katana": bool(data.get("katana")),
@@ -92,8 +115,32 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def create_app():
+def create_app(host: str = "127.0.0.1", port: int = 8711):
     app = Flask(__name__)
+    allowed_hosts = {f"{h}:{port}" for h in {host, "127.0.0.1", "localhost"}}
+    allowed_origins = {f"http://{h}" for h in allowed_hosts}
+
+    @app.before_request
+    def _guard():
+        # Protège contre le DNS-rebinding et les POST d'autres sites ouverts
+        # dans le navigateur : on n'accepte que l'accès local, sans Origin tiers.
+        if request.headers.get("Host") not in allowed_hosts:
+            return jsonify(error="accès refusé"), 403
+        origin = request.headers.get("Origin")
+        if origin is not None and origin not in allowed_origins:
+            return jsonify(error="accès refusé"), 403
+        return None
+
+    @app.after_request
+    def _headers(resp):
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';"
+            " connect-src 'self'; img-src 'self' data:; base-uri 'none';"
+            " form-action 'none'; frame-ancestors 'none'"
+        )
+        return resp
 
     @app.route("/")
     def index():
@@ -101,12 +148,18 @@ def create_app():
 
     @app.route("/run", methods=["POST"])
     def run():
+        if request.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return jsonify(error="type de contenu invalide"), 400
         data = request.get_json(force=True, silent=True) or {}
         settings = _settings_from_form(data)
-        if not settings["seed_urls"] and not settings["tranco"]:
-            return jsonify(error="Aucune seed : saisissez des URL ou un fichier Tranco."), 400
+        if not settings["seed_urls"] and not settings["tranco"] \
+                and not (settings["domcop"] or settings["majestic"] or settings["umbrella"]
+                         or settings["fetch_domcop"] or settings["fetch_majestic"]
+                         or settings["fetch_umbrella"]):
+            return jsonify(error="Aucune seed : saisissez des URL, un Tranco ou une liste classée."), 400
         job_id = uuid.uuid4().hex
         with _LOCK:
+            _prune_jobs()
             _JOBS[job_id] = {"done": False, "stage": "start", "count": 0}
         threading.Thread(target=_run_job, args=(job_id, settings), daemon=True).start()
         return jsonify(job_id=job_id)
@@ -133,7 +186,7 @@ def serve(host: str = "127.0.0.1", port: int = 8711) -> None:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     except Exception:
         pass
-    create_app().run(host=host, port=port, threaded=True)
+    create_app(host=host, port=port).run(host=host, port=port, threaded=True)
 
 
 _PAGE = r"""<!DOCTYPE html>
@@ -188,6 +241,17 @@ input.filter{max-width:240px;margin-bottom:8px}
       <input type="number" id="tranco_top" placeholder="top N" style="max-width:90px">
     </div>
 
+    <h2>Listes classées</h2>
+    <p class="hint">Chemin d'un fichier déjà téléchargé, ou coche « télécharger ».
+      Formats .csv / .csv.gz / .csv.zip.</p>
+    <input type="text" id="domcop" placeholder="DomCop Top 10M (.csv/.zip)" style="margin-top:4px">
+    <label class="chk"><input type="checkbox" id="fetch_domcop"> télécharger DomCop (Open PageRank — attribution)</label>
+    <input type="text" id="majestic" placeholder="Majestic Million (.csv)" style="margin-top:4px">
+    <label class="chk"><input type="checkbox" id="fetch_majestic"> télécharger Majestic Million</label>
+    <input type="text" id="umbrella" placeholder="Cisco Umbrella 1M (.csv/.zip)" style="margin-top:4px">
+    <label class="chk"><input type="checkbox" id="fetch_umbrella"> télécharger Umbrella (⚠ fraîcheur à vérifier)</label>
+    <p class="hint">top N (listes classées) <input type="number" id="list_top" placeholder="0 = tout" style="width:90px;display:inline"></p>
+
     <h2>Crawl actif</h2>
     <label class="chk"><input type="checkbox" id="katana"> katana (crawl profond)</label>
     <label class="chk"><input type="checkbox" id="crawl"> crawler intégré (same-origin)</label>
@@ -197,6 +261,7 @@ input.filter{max-width:240px;margin-bottom:8px}
     <label class="chk"><input type="checkbox" id="wayback"> Wayback Machine</label>
     <label class="chk"><input type="checkbox" id="discover"> robots.txt + sitemap.xml</label>
     <label class="chk"><input type="checkbox" id="extract_js"> endpoints dans le JS</label>
+    <label class="chk"><input type="checkbox" id="crt_sh"> crt.sh (Certificate Transparency — sous-domaines)</label>
 
     <h2>Génération</h2>
     <label class="chk"><input type="checkbox" id="paths" checked> chemins (wordlist/défaut)</label>
@@ -250,9 +315,10 @@ input.filter{max-width:240px;margin-bottom:8px}
 let DATA={rows:[],sites:[]}, urlSort={c:2,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 async function launch(){
-  const ids=['seeds','tranco','tranco_top','katana','crawl','common_crawl','wayback','discover',
-    'extract_js','paths','wordlist','extensions','api_key','smtp','config','depth','validate',
-    'threads','timeout'];
+  const ids=['seeds','tranco','tranco_top','domcop','majestic','umbrella','fetch_domcop',
+    'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
+    'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
+    'depth','validate','threads','timeout'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
   setStatus('Lancement…');

@@ -7,6 +7,7 @@ Sources :
   - sitemap.xml (balises <loc>, index récursifs)
   - Wayback Machine (CDX API)
   - Common Crawl (index API)
+  - Certificate Transparency / crt.sh (sous-domaines réels d'un domaine)
   - extraction d'endpoints dans les fichiers JS liés à une page
 
 Toutes les fonctions réseau échouent silencieusement (renvoient une liste
@@ -19,6 +20,8 @@ from typing import List, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
+
+import sources
 
 DEFAULT_USER_AGENT = "url-generator/1.0 (+security-recon)"
 
@@ -40,25 +43,13 @@ def load_wordlist(path: str) -> List[str]:
 
 
 def load_tranco(path: str, top_n: int = 0) -> List[str]:
-    """
-    Charge des domaines depuis une liste Tranco (CSV « rang,domaine ») et les
-    renvoie en URL https://. `top_n` > 0 limite aux N premiers rangs.
+    """Charge une liste Tranco (CSV « rang,domaine ») en URL https://.
 
-    Télécharger la liste sur https://tranco-list.eu/ (fichier .csv).
+    Conservé pour compatibilité : délègue à :func:`sources.load_tranco`, qui
+    gère aussi les formats .csv.gz / .csv.zip. Les autres listes classées
+    (DomCop, Majestic, Umbrella) vivent dans le module ``sources``.
     """
-    urls: List[str] = []
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        for i, line in enumerate(f):
-            if top_n and i >= top_n:
-                break
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            # Format « rang,domaine » ; tolère une colonne unique (domaine seul).
-            domain = line.split(",")[-1].strip()
-            if domain:
-                urls.append(f"https://{domain}")
-    return urls
+    return sources.load_tranco(path, top_n=top_n)
 
 
 def fetch_robots_paths(
@@ -282,3 +273,49 @@ def crawl(
                 seen.add(link)
                 queue.append((link, depth + 1))
     return sorted(discovered)
+
+
+def fetch_crtsh_hosts(
+    domain: str,
+    timeout: int = 30,
+    user_agent: str = DEFAULT_USER_AGENT,
+    limit: int = 5000,
+) -> List[str]:
+    """Hôtes/sous-domaines réels d'un domaine via Certificate Transparency (crt.sh).
+
+    Certificate Transparency est public par conception : les autorités publient
+    chaque certificat émis dans des logs auditables. crt.sh est une interface
+    gratuite d'interrogation de ces logs. C'est souvent la source la plus riche
+    pour découvrir de vrais hôtes.
+
+    Interroge l'API JSON publique (``?q=%25.domaine&output=json``) et renvoie des
+    URL ``https://hôte`` uniques et triées. Les wildcards (``*.exemple.com``) et
+    les entrées hors du domaine demandé sont ignorés. Échec silencieux (liste
+    vide) en cas d'erreur réseau ou de réponse illisible.
+    """
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not domain:
+        return []
+    api = f"https://crt.sh/?q=%25.{domain}&output=json"
+    hosts = set()
+    try:
+        resp = requests.get(api, timeout=timeout, headers=_headers(user_agent))
+        if resp.status_code >= 400:
+            return []
+        data = resp.json()
+    except (requests.exceptions.RequestException, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        for name in str(entry.get("name_value", "")).splitlines():
+            name = name.strip().lower().rstrip(".")
+            if not name or name.startswith("*.") or " " in name:
+                continue
+            if name == domain or name.endswith("." + domain):
+                hosts.add(name)
+        if len(hosts) >= limit:
+            break
+    return [f"https://{h}" for h in sorted(hosts)]

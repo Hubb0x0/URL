@@ -1,4 +1,13 @@
 .aider*
+
+# Listes de domaines téléchargées (DomCop / Majestic / Umbrella)
+/lists/
+*.csv.zip
+*.csv.gz
+majestic_million.csv
+umbrella-top-1m.csv*
+domcop-top10m.csv*
+
 __pycache__/
 *.py[cod]
 *$py.class
@@ -20,3 +29,7 @@ wheels/
 .installed.cfg
 *.egg
 MANIFEST
+
+# Environnement de dev local
+.venv/
+_smoke/

@@ -1,0 +1,171 @@
+"""Tests de non-régression pour le dépôt URL (hors réseau)."""
+from __future__ import annotations
+
+import gzip
+import io
+import zipfile
+
+import pytest
+
+import sources
+import ranking
+import discovery
+import generate_urls as gen
+
+
+# --- sources.py : listes classées -------------------------------------------------
+
+def test_load_tranco(tmp_path):
+    f = tmp_path / "tranco.csv"
+    f.write_text("1,google.com\n2,youtube.com\n3,facebook.com\n", encoding="utf-8")
+    assert sources.load_tranco(f) == [
+        "https://google.com", "https://youtube.com", "https://facebook.com"]
+
+
+def test_load_tranco_top_n(tmp_path):
+    f = tmp_path / "tranco.csv"
+    f.write_text("1,a.com\n2,b.com\n3,c.com\n", encoding="utf-8")
+    assert sources.load_tranco(f, top_n=2) == ["https://a.com", "https://b.com"]
+
+
+def test_load_domcop_header_and_column(tmp_path):
+    f = tmp_path / "domcop.csv"
+    f.write_text('"Rank","Domain","Open Page Rank"\n'
+                 '"1","google.com","10.00"\n'
+                 '"2","facebook.com","9.99"\n', encoding="utf-8")
+    assert sources.load_domcop(f) == ["https://google.com", "https://facebook.com"]
+
+
+def test_load_majestic_third_column(tmp_path):
+    f = tmp_path / "majestic.csv"
+    f.write_text("GlobalRank,TldRank,Domain,TLD,RefSubNets,RefIPs\n"
+                 "1,1,google.com,com,1,1\n"
+                 "2,1,facebook.com,com,1,1\n", encoding="utf-8")
+    assert sources.load_majestic(f) == ["https://google.com", "https://facebook.com"]
+
+
+def test_load_umbrella_from_zip(tmp_path):
+    z = tmp_path / "umbrella.csv.zip"
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("top-1m.csv", "1,google.com\n2,netflix.com\n")
+    assert sources.load_umbrella(z) == ["https://google.com", "https://netflix.com"]
+
+
+def test_load_ranked_from_gz(tmp_path):
+    g = tmp_path / "list.csv.gz"
+    with gzip.open(g, "wt", encoding="utf-8") as fh:
+        fh.write("1,a.com\n2,b.com\n")
+    assert sources.load_tranco(g) == ["https://a.com", "https://b.com"]
+
+
+def test_clean_domain_strips_scheme_and_path():
+    assert sources._clean_domain("HTTPS://Example.com/path") == "example.com"
+    assert sources._clean_domain('"example.org"') == "example.org"
+
+
+def test_discovery_load_tranco_delegates(tmp_path):
+    f = tmp_path / "t.csv"
+    f.write_text("1,example.com\n", encoding="utf-8")
+    assert discovery.load_tranco(f) == ["https://example.com"]
+
+
+# --- generate_urls.py : génération -------------------------------------------------
+
+def test_patterns_default_no_crash_regression():
+    """Régression : --patterns sans config ne doit plus lever TypeError et doit
+    appliquer DEFAULT_PATTERNS."""
+    out = gen.generate_all_variations(["https://exemple.fr"], patterns=True)
+    assert out, "les patterns par défaut devraient produire des URL"
+    assert "https://exemple.fr/graphql" in out
+    assert "https://exemple.fr/robots.txt" in out
+
+
+def test_patterns_custom_config(tmp_path):
+    cfg = tmp_path / "p.yaml"
+    pytest.importorskip("yaml")
+    cfg.write_text("patterns:\n  - /only\n", encoding="utf-8")
+    out = gen.generate_all_variations(
+        ["https://x.fr"], patterns=True, patterns_config=str(cfg))
+    assert out == ["https://x.fr/only"]
+
+
+def test_deduplicate_urls_normalizes_query_order():
+    urls = [
+        "https://a.com/x?b=2&a=1",
+        "https://a.com/x?a=1&b=2",  # même ressource, ordre de query différent
+        "https://a.com/y",
+    ]
+    assert gen.deduplicate_urls(urls) == [
+        "https://a.com/x?b=2&a=1", "https://a.com/y"]
+
+
+def test_calculate_criticality_bounded():
+    low = gen.calculate_criticality("https://a.com/")
+    high = gen.calculate_criticality("https://a.com/admin?secret=KEY_AWS")
+    assert 0 <= low <= high <= 100
+
+
+def test_registrable():
+    assert gen._registrable("api.exemple.com:443") == "exemple.com"
+    assert gen._registrable("user@host.exemple.com") == "exemple.com"
+    assert gen._registrable("localhost") == "localhost"
+
+
+# --- ranking.py : score d'exposition -----------------------------------------------
+
+def test_site_scores_only_counts_live():
+    results = {
+        "https://a.com/.env": {"valid": True},
+        "https://a.com/admin": {"valid": True},
+        "https://b.com/.git/config": {"valid": False},  # pas vivant -> ignoré
+    }
+    sites = ranking.site_scores(results)
+    by_dom = {s["domain"]: s for s in sites}
+    assert by_dom["a.com"]["score"] > 0
+    assert ".env exposé" in by_dom["a.com"]["hits"]
+    assert by_dom["b.com"]["score"] == 0
+    # trié par score décroissant
+    assert sites[0]["domain"] == "a.com"
+
+
+def test_site_scores_capped_and_deduped():
+    results = {f"https://a.com/.env{i}": {"valid": True} for i in range(10)}
+    results["https://a.com/.env"] = {"valid": True}
+    sites = ranking.site_scores(results)
+    s = sites[0]
+    assert s["score"] <= 100
+    assert s["hits"] == sorted(set(s["hits"]))  # pas de doublon
+
+
+# --- discovery.py : crt.sh (parsing, hors réseau) ----------------------------------
+
+class _FakeResp:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+
+    def json(self):
+        import json
+        return json.loads(self._payload)
+
+
+def test_crtsh_parsing(monkeypatch):
+    payload = (
+        '[{"name_value": "a.exemple.com\\n*.exemple.com"},'
+        ' {"name_value": "b.exemple.com"},'
+        ' {"name_value": "autre-domaine.com"}]'
+    )
+    monkeypatch.setattr(discovery.requests, "get",
+                        lambda *a, **k: _FakeResp(payload))
+    hosts = discovery.fetch_crtsh_hosts("exemple.com")
+    assert hosts == ["https://a.exemple.com", "https://b.exemple.com"]
+    # wildcard ignoré, domaine hors scope ignoré
+    assert "https://*.exemple.com" not in hosts
+    assert all("autre-domaine.com" not in h for h in hosts)
+
+
+def test_crtsh_network_error_returns_empty(monkeypatch):
+    def boom(*a, **k):
+        raise discovery.requests.exceptions.RequestException("down")
+    monkeypatch.setattr(discovery.requests, "get", boom)
+    assert discovery.fetch_crtsh_hosts("exemple.com") == []

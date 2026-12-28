@@ -153,6 +153,13 @@ Examples:
         help="Enable extended generation (all features enabled)",
     )
     parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Profil « tout » : active toutes les sources (katana, crawl, crt.sh, "
+             "Wayback, Common Crawl, discover, JS) + validation + ranking + wordlist "
+             "medium. Rien d'autre à préciser que les seeds (-i).",
+    )
+    parser.add_argument(
         "--paths-list",
         type=str,
         nargs="*",
@@ -1164,6 +1171,17 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
 
 def _settings_from_args(args) -> Dict[str, Any]:
     """Construit le dict de settings du pipeline depuis les arguments CLI."""
+    if getattr(args, "auto", False):
+        # Profil « tout » : active toutes les sources + génération + validation,
+        # pour n'avoir rien à cocher (pendant pour la veille planifiée).
+        args.katana = args.crawl = args.discover = args.extract_js = True
+        args.common_crawl = args.wayback = args.crt_sh = True
+        args.paths = args.smtp = args.extensions = args.api_key = True
+        args.validate = args.rank_sites = True
+        if not args.wordlist:
+            _mw = Path(__file__).resolve().parent / "wordlists" / "paths-medium.txt"
+            if _mw.exists():
+                args.wordlist = str(_mw)
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,

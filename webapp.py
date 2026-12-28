@@ -236,7 +236,15 @@ input.filter{max-width:240px;margin-bottom:8px}
   <div class="panel">
     <h2>Seeds</h2>
     <textarea id="seeds" placeholder="https://exemple.com&#10;https://api.exemple.com"></textarea>
-    <p class="hint">Une URL par ligne.</p>
+    <p class="hint">Une URL par ligne. C'est la seule chose à remplir.</p>
+
+    <h2>Profil</h2>
+    <label class="chk"><input type="radio" name="profil" value="rapide" onchange="applyProfile(this.value)"> <b>Rapide</b> — chemins + test de vivacité (rapide, discret)</label>
+    <label class="chk"><input type="radio" name="profil" value="complet" checked onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium)</label>
+    <p class="hint">Le profil coche tout pour toi. « Complet » est plus long et plus bruyant sur les cibles. Les options ci-dessous ne servent qu'à ajuster finement.</p>
+
+    <details class="adv" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+    <summary style="cursor:pointer;color:var(--acc);font-weight:600">⚙ Options avancées (facultatif)</summary>
     <div class="row" style="margin-top:8px">
       <input type="text" id="tranco" placeholder="chemin liste Tranco (.csv)">
       <input type="number" id="tranco_top" placeholder="top N" style="max-width:90px">
@@ -282,6 +290,7 @@ input.filter{max-width:240px;margin-bottom:8px}
       <input type="number" id="threads" value="10" placeholder="threads">
       <input type="number" id="timeout" value="6" placeholder="timeout s">
     </div>
+    </details>
 
     <button id="go" onclick="launch()">Lancer</button>
   </div>
@@ -316,6 +325,17 @@ input.filter{max-width:240px;margin-bottom:8px}
 <script>
 let DATA={rows:[],sites:[]}, urlSort={c:2,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
+function setChk(id,v){document.getElementById(id).checked=v;}
+function applyProfile(p){
+  // Un profil pré-coche les options avancées : le novice n'a rien à toucher.
+  const full = (p==='complet');
+  ['katana','crawl','common_crawl','wayback','discover','extract_js','crt_sh',
+   'smtp','extensions','api_key'].forEach(i=>setChk(i,full));
+  setChk('paths',true); setChk('validate',true);
+  document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';
+  document.getElementById('depth').value = full ? 2 : 1;
+}
+window.addEventListener('DOMContentLoaded',()=>applyProfile('complet'));
 async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',

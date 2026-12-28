@@ -3,15 +3,20 @@
 generate_urls.py - CLI tool to generate URL variations from inputs.
 
 Supports parsing .txt files, generating paths, keys, patterns, and extensions,
-and exporting results to .txt or TSV files.
+and exporting results to .txt, TSV, JSON, NDJSON, or HTML files.
 """
 
 import argparse
 import csv
+import json
 import os
 import sys
 from pathlib import Path
-from typing import List, Set, Tuple
+from typing import List, Set, Tuple, Dict, Any, Optional
+from urllib.parse import urlparse, urljoin
+
+import requests
+from jinja2 import Template
 
 from generators import from_paths, from_keys, from_patterns, extensions
 
@@ -67,6 +72,14 @@ DEFAULT_EXTENSIONS = [
 
 DEFAULT_DEPTH = 2
 
+# Scoring weights for criticality
+CRITICALITY_WEIGHTS = {
+    "path": {"api": 10, "admin": 15, "auth": 12, "v1": 5, "v2": 5},
+    "key": {"stripe": 10, "aws": 12, "openai": 14, "github": 11, "smtp": 8},
+    "exposure": {"key_param": 8, "token_param": 7, "auth_param": 9},
+    "extension": {"json": 6, "xml": 5, "yaml": 7, "csv": 4},
+}
+
 
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
@@ -93,7 +106,7 @@ Examples:
         "--output",
         type=str,
         required=True,
-        help="Output file path (.txt or .tsv)",
+        help="Output file path (.txt, .tsv, .json, .ndjson, .html)",
     )
     parser.add_argument(
         "--paths",
@@ -152,6 +165,52 @@ Examples:
         default=None,
         help="Custom patterns for generation",
     )
+    parser.add_argument(
+        "--patterns-config",
+        type=str,
+        default=None,
+        help="Path to YAML/JSON config file for custom patterns",
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Perform active HTTP validation on generated URLs",
+    )
+    parser.add_argument(
+        "--validate-timeout",
+        type=int,
+        default=5,
+        help="Timeout in seconds for HTTP validation requests",
+    )
+    parser.add_argument(
+        "--filter-type",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Filter output by type (api, smtp, admin, key-exposed, etc.)",
+    )
+    parser.add_argument(
+        "--deduplicate",
+        action="store_true",
+        help="Enable intelligent deduplication of generated URLs",
+    )
+    parser.add_argument(
+        "--common-crawl",
+        action="store_true",
+        help="Integrate Common Crawl Index API for discovered URLs",
+    )
+    parser.add_argument(
+        "--cc-domain",
+        type=str,
+        default=None,
+        help="Domain to query in Common Crawl Index API",
+    )
+    parser.add_argument(
+        "--cc-date",
+        type=str,
+        default="latest",
+        help="Snapshot date for Common Crawl (e.g., 2023-20, latest)",
+    )
 
     return parser.parse_args()
 
@@ -166,6 +225,24 @@ def read_urls(input_path: str) -> List[str]:
                 continue
             urls.append(line)
     return urls
+
+
+def load_patterns_config(config_path: str) -> List[str]:
+    """Load custom patterns from YAML or JSON config file."""
+    path = Path(config_path)
+    if not path.exists():
+        return []
+
+    content = path.read_text(encoding="utf-8")
+    if path.suffix in [".yaml", ".yml"]:
+        import yaml
+
+        data = yaml.safe_load(content)
+        return data.get("patterns", [])
+    elif path.suffix == ".json":
+        data = json.loads(content)
+        return data.get("patterns", [])
+    return []
 
 
 def generate_path_variations(
@@ -296,6 +373,101 @@ def generate_extension_variations(
     return variations
 
 
+def calculate_criticality(url: str) -> int:
+    """Calculate criticality score (0–100) for a URL."""
+    score = 0
+    url_lower = url.lower()
+
+    # Path-based scoring
+    for path_type, weight in CRITICALITY_WEIGHTS["path"].items():
+        if path_type in url_lower:
+            score += weight
+
+    # Key-based scoring
+    for key_type, weight in CRITICALITY_WEIGHTS["key"].items():
+        if key_type in url_lower:
+            score += weight
+
+    # Exposure-based scoring
+    for exposure_type, weight in CRITICALITY_WEIGHTS["exposure"].items():
+        if exposure_type in url_lower:
+            score += weight
+
+    # Extension-based scoring
+    for ext_type, weight in CRITICALITY_WEIGHTS["extension"].items():
+        if ext_type in url_lower:
+            score += weight
+
+    # Cap at 100
+    return min(score, 100)
+
+
+def validate_url(url: str, timeout: int = 5) -> Dict[str, Any]:
+    """Perform active HTTP validation on a URL."""
+    result = {
+        "url": url,
+        "status": "pending",
+        "status_code": None,
+        "elapsed_ms": None,
+        "valid": False,
+    }
+    try:
+        response = requests.get(url, timeout=timeout)
+        result["status"] = "success"
+        result["status_code"] = response.status_code
+        result["elapsed_ms"] = int(response.elapsed.total_seconds() * 1000)
+        result["valid"] = response.status_code < 400
+    except requests.exceptions.RequestException as e:
+        result["status"] = "error"
+        result["error"] = str(e)
+    return result
+
+
+def deduplicate_urls(urls: List[str]) -> List[str]:
+    """Intelligently deduplicate URLs."""
+    seen = set()
+    deduped = []
+    for url in urls:
+        # Normalize URL (strip trailing slashes, sort query params)
+        parsed = urlparse(url)
+        query = "&".join(sorted(parsed.query.split("&"))) if parsed.query else ""
+        normalized = f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{query}"
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(url)
+    return deduped
+
+
+def fetch_common_crawl_urls(
+    domain: str, date: str = "latest"
+) -> List[str]:
+    """Fetch discovered URLs from Common Crawl Index API."""
+    if date == "latest":
+        # Fetch latest snapshot
+        try:
+            resp = requests.get(
+                "https://index.commoncrawl.org/collisions.json"
+            )
+            snapshots = resp.json()
+            date = snapshots[0]["id"]
+        except Exception:
+            date = "2023-20"
+
+    api_url = f"https://index.commoncrawl.org/CC-MAIN-{date}-index?url={domain}*&output=json"
+    urls = []
+    try:
+        resp = requests.get(api_url)
+        for line in resp.text.strip().split("\n"):
+            if line:
+                data = json.loads(line)
+                url = data.get("url", "")
+                if url:
+                    urls.append(url)
+    except Exception:
+        pass
+    return urls
+
+
 def generate_all_variations(
     urls: List[str],
     paths: bool = False,
@@ -308,13 +480,14 @@ def generate_all_variations(
     custom_paths: List[str] = None,
     custom_keys: List[str] = None,
     custom_patterns: List[str] = None,
+    patterns_config: str = None,
 ) -> List[str]:
     """Generate all URL variations based on options."""
     all_variations: Set[str] = set()
 
     if paths or extended:
         path_variations = generate_path_variations(
-            urls, depth=depth, paths=custom_paths
+            urls, depth=depth, paths=custom_paths or custom_paths
         )
         all_variations.update(path_variations)
 
@@ -324,7 +497,7 @@ def generate_all_variations(
 
     if patterns or extended:
         pattern_variations = generate_pattern_variations(
-            urls, patterns=custom_patterns
+            urls, patterns=custom_patterns or load_patterns_config(patterns_config)
         )
         all_variations.update(pattern_variations)
 
@@ -340,6 +513,21 @@ def generate_all_variations(
     all_variations.update(ext_variations)
 
     return sorted(list(all_variations))
+
+
+def filter_variations(
+    variations: List[str], types: List[str] = None
+) -> List[str]:
+    """Filter variations by type (api, smtp, admin, key-exposed, etc.)."""
+    if not types:
+        return variations
+
+    filtered = []
+    for url in variations:
+        url_lower = url.lower()
+        if any(t in url_lower for t in types):
+            filtered.append(url)
+    return filtered
 
 
 def export_to_txt(variations: List[str], output_path: str) -> None:
@@ -373,12 +561,130 @@ def export_to_tsv(variations: List[str], output_path: str) -> None:
             writer.writerow([url, url_type, "generate_urls"])
 
 
+def export_to_json(variations: List[str], output_path: str) -> None:
+    """Export variations to a JSON file."""
+    data = [
+        {
+            "url": url,
+            "criticality": calculate_criticality(url),
+        }
+        for url in variations
+    ]
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def export_to_ndjson(variations: List[str], output_path: str) -> None:
+    """Export variations to an NDJSON file."""
+    with open(output_path, "w", encoding="utf-8") as f:
+        for url in variations:
+            f.write(
+                json.dumps(
+                    {
+                        "url": url,
+                        "criticality": calculate_criticality(url),
+                    }
+                )
+                + "\n"
+            )
+
+
+def export_to_html(
+    variations: List[str], output_path: str, validate: bool = False
+) -> None:
+    """Export variations to an HTML report."""
+    template = Template(
+        """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>URL Generation Report</title>
+    <style>
+        body { font-family: sans-serif; margin: 2rem; }
+        h1 { color: #333; }
+        table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+        th, td { padding: 0.5rem; border: 1px solid #ddd; text-align: left; }
+        th { background-color: #f5f5f5; }
+        .critical { color: #d9534f; }
+        .high { color: #f0ad4e; }
+        .medium { color: #5bc0de; }
+        .low { color: #5cb85c; }
+        .summary { margin-bottom: 2rem; }
+        .summary div { margin: 0.5rem 0; }
+    </style>
+</head>
+<body>
+    <h1>URL Generation Report</h1>
+    <div class="summary">
+        <div>Total URLs: {{ total }}</div>
+        <div>Average Criticality: {{ avg_criticality }}</div>
+        <div>Validation Status: {{ validation_status }}</div>
+    </div>
+    <table>
+        <thead>
+            <tr>
+                <th>URL</th>
+                <th>Criticality</th>
+                <th>Status</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for item in items %}
+            <tr class="{% if item.criticality >= 70 %}critical{% elif item.criticality >= 50 %}high{% elif item.criticality >= 30 %}medium{% else %}low{% endif %}">
+                <td>{{ item.url }}</td>
+                <td>{{ item.criticality }}</td>
+                <td>{{ item.status or 'N/A' }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</body>
+</html>
+"""
+    )
+
+    items = [
+        {
+            "url": url,
+            "criticality": calculate_criticality(url),
+            "status": "OK",
+        }
+        for url in variations
+    ]
+
+    if validate:
+        for item in items:
+            result = validate_url(item["url"])
+            item["status"] = result["status"]
+
+    html = template.render(
+        total=len(items),
+        avg_criticality=int(
+            sum(item["criticality"] for item in items) / len(items)
+        )
+        if items
+        else 0,
+        validation_status="Enabled" if validate else "Disabled",
+        items=items,
+    )
+
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html)
+
+
 def main() -> None:
     """Main entry point."""
     args = parse_args()
 
     # Read input URLs
     urls = read_urls(args.input)
+
+    # Optionally fetch from Common Crawl
+    if args.common_crawl and args.cc_domain:
+        cc_urls = fetch_common_crawl_urls(
+            args.cc_domain, date=args.cc_date
+        )
+        urls.extend(cc_urls)
 
     # Generate variations
     variations = generate_all_variations(
@@ -393,12 +699,29 @@ def main() -> None:
         custom_paths=args.paths_list,
         custom_keys=args.keys_list,
         custom_patterns=args.patterns_list,
+        patterns_config=args.patterns_config,
     )
+
+    # Apply filtering
+    if args.filter_type:
+        variations = filter_variations(variations, args.filter_type)
+
+    # Apply deduplication
+    if args.deduplicate:
+        variations = deduplicate_urls(variations)
 
     # Export results
     output_path = Path(args.output)
     if output_path.suffix == ".tsv":
         export_to_tsv(variations, args.output)
+    elif output_path.suffix == ".json":
+        export_to_json(variations, args.output)
+    elif output_path.suffix == ".ndjson":
+        export_to_ndjson(variations, args.output)
+    elif output_path.suffix == ".html":
+        export_to_html(
+            variations, args.output, validate=args.validate
+        )
     else:
         export_to_txt(variations, args.output)
 

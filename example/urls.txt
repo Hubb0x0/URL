@@ -41,3 +41,13 @@ https://api.example.com/smtp/templates
 https://api.example.com?key=API_KEY
 https://api.example.com?token=API_KEY
 https://api.example.com?auth=API_KEY
+
+# URLs for criticality scoring (high criticality examples)
+https://api.example.com/admin/settings?stripe_key=sk_live_abc123
+https://api.example.com/api/v2/users?aws_key=AKIAIOSFODNN7EXAMPLE
+https://api.example.com/graphql?openai_key=sk-proj-xyz789
+
+# URLs for validation testing (active HTTP checks)
+https://api.example.com/health
+https://api.example.com/status
+https://api.example.com/api/v1/health

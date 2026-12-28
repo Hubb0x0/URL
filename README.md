@@ -18,7 +18,19 @@ pip install -r requirements.txt
 #   go install github.com/projectdiscovery/katana/cmd/katana@latest
 ```
 
-## Utilisation
+## Interface web (le plus simple)
+
+```bash
+python generate_urls.py --serve        # ouvre http://127.0.0.1:8711
+```
+
+Une page : on colle les seeds (ou un fichier Tranco), on coche les sources
+(katana, archives, découverte, wordlist…), on lance, et on obtient deux
+tableaux triables — **Sites par probabilité d'exposition** et la liste d'URL —
+avec exports TXT/CSV/JSON. Le scan tourne en tâche de fond avec un indicateur
+d'avancement. (nécessite `flask`)
+
+## Ligne de commande
 
 ```bash
 python generate_urls.py -i urls.txt -o urls.txt          # un URL par ligne
@@ -73,10 +85,20 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL) et/ou `--tranco`
 | `--delay S` | Délai (s) entre requêtes par worker |
 | `--user-agent UA` | User-Agent personnalisé |
 | `--no-verify-tls` | Désactive la vérification du certificat TLS |
+| `--rank-sites` | Classe les sites par probabilité d'exposition SMTP/clés (chemins indicateurs *live* ; nécessite `--validate`) |
 | `--deduplicate` | Déduplication normalisée des URL |
 | `--filter-type T…` | Ne garde que les URL contenant ces types |
 | `--resume` | Ignore les URL déjà présentes dans la sortie existante (`.txt`/`.ndjson`) |
 | `-o`, `--output FILE` | Sortie ; format déduit de l'extension (`.txt`, `.tsv`, `.json`, `.ndjson`, `.html`) |
+
+### Classement des sites (probabilité d'exposition)
+
+Avec `--validate --rank-sites`, chaque domaine reçoit un score (0–100) d'après
+les **chemins indicateurs qui répondent réellement** : un `.env`, un `.git/config`,
+`/actuator/env`, un `docker-compose`, une sauvegarde `.sql`… pèsent lourd ; un
+`/admin` en 404 ne compte pas. Les domaines sont triés décroissant, pour viser
+les plus prometteurs d'abord (puis clearkey). Même logique dans l'interface web,
+où les sites les mieux classés remontent en haut.
 
 Avec une sortie `.ndjson` + backend threads, les résultats sont écrits **au fil
 de l'eau** (streaming), ce qui permet les très gros scans et la reprise.

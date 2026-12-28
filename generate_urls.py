@@ -9,6 +9,7 @@ and exporting results to .txt, TSV, JSON, NDJSON, or HTML files.
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 from typing import List, Set, Dict, Any
 from urllib.parse import urlparse
@@ -19,6 +20,7 @@ from jinja2 import Template
 import discovery
 import validation
 import katana
+import ranking
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -105,7 +107,7 @@ Examples:
         "-o",
         "--output",
         type=str,
-        required=True,
+        default=None,
         help="Output file path (.txt, .tsv, .json, .ndjson, .html)",
     )
     parser.add_argument(
@@ -336,6 +338,30 @@ Examples:
         "--resume",
         action="store_true",
         help="Skip URLs already present in the existing output file (.txt/.ndjson)",
+    )
+    parser.add_argument(
+        "--rank-sites",
+        action="store_true",
+        help="Rank sites by exposure likelihood (SMTP/keys) from live indicator paths (needs --validate)",
+    )
+
+    # --- Interface web locale ---
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Launch the local web interface instead of running from the CLI",
+    )
+    parser.add_argument(
+        "--serve-host",
+        type=str,
+        default="127.0.0.1",
+        help="Host for the web interface (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--serve-port",
+        type=int,
+        default=8711,
+        help="Port for the web interface (default: 8711)",
     )
 
     return parser.parse_args()
@@ -785,10 +811,8 @@ def export_to_html(
         f.write(html)
 
 
-def _domains_for_discovery(args, urls: List[str]) -> List[str]:
-    """Domains to query against archive indexes (explicit --cc-domain or seeds)."""
-    if args.cc_domain:
-        return [args.cc_domain]
+def _domains_from_urls(urls: List[str]) -> List[str]:
+    """Unique netlocs from a list of URLs, order preserved."""
     domains = []
     for u in urls:
         netloc = urlparse(u).netloc
@@ -797,167 +821,233 @@ def _domains_for_discovery(args, urls: List[str]) -> List[str]:
     return domains
 
 
-def main() -> None:
-    """Main entry point."""
-    args = parse_args()
+def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
+    """Construit la liste d'URL agrégée (seeds + katana + passif + variantes).
 
-    # Optional external config (paths / patterns / keys / extensions).
-    custom_paths = args.paths_list
-    custom_keys = args.keys_list
-    custom_patterns = args.patterns_list
+    `settings` est un dict (voir _settings_from_args pour les clés). `progress`,
+    s'il est fourni, est appelé progress(stage: str, count: int) à chaque étape.
+    Pas de validation ni d'écriture de fichier ici.
+    """
+    def note(stage, count):
+        if progress:
+            progress(stage, count)
+
+    g = settings.get
+    custom_paths = g("paths_list")
+    custom_keys = g("keys_list")
+    custom_patterns = g("patterns_list")
     custom_extensions = None
-    if args.config:
-        cfg = load_config(args.config)
+    if g("config"):
+        cfg = load_config(g("config"))
         custom_paths = custom_paths or cfg.get("paths")
         custom_keys = custom_keys or cfg.get("keys")
         custom_patterns = custom_patterns or cfg.get("patterns")
         custom_extensions = cfg.get("extensions")
+    if g("wordlist"):
+        custom_paths = discovery.load_wordlist(g("wordlist"))
 
-    # Wordlist overrides path sources.
-    if args.wordlist:
-        custom_paths = discovery.load_wordlist(args.wordlist)
-
-    # --- Seeds : URL d'entrée + Tranco ---
-    urls = read_urls(args.input) if args.input else []
-    if args.tranco:
-        urls = urls + discovery.load_tranco(args.tranco, top_n=args.tranco_top)
-    # dédoublonne les seeds en gardant l'ordre
+    # --- Seeds : URL directes + fichier + Tranco ---
+    urls = list(g("seed_urls") or [])
+    if g("input_file"):
+        urls += read_urls(g("input_file"))
+    if g("tranco"):
+        urls += discovery.load_tranco(g("tranco"), top_n=g("tranco_top") or 0)
     seen, seeds = set(), []
     for u in urls:
-        if u not in seen:
+        if u and u not in seen:
             seen.add(u)
             seeds.append(u)
     urls = seeds
+    note("seeds", len(urls))
     if not urls:
-        print("Aucune seed : fournissez -i, et/ou --tranco.")
-        return
+        return []
 
-    ua = args.user_agent
+    ua = g("user_agent") or validation.DEFAULT_USER_AGENT
     discovered: List[str] = []
 
-    # --- Crawl actif : katana (binaire externe) ---
-    if args.katana:
-        if katana.available(args.katana_bin):
-            discovered.extend(
-                katana.run(
-                    urls,
-                    depth=args.katana_depth,
-                    concurrency=args.threads,
-                    binary=args.katana_bin,
-                )
+    if g("katana"):
+        if katana.available(g("katana_bin") or "katana"):
+            discovered += katana.run(
+                urls, depth=g("katana_depth") or 2,
+                concurrency=g("threads") or 10, binary=g("katana_bin") or "katana",
             )
+            note("katana", len(discovered))
         else:
-            print(f"katana introuvable ('{args.katana_bin}') : étape ignorée. "
-                  "Installez-le avec `go install "
-                  "github.com/projectdiscovery/katana/cmd/katana@latest`.")
+            note("katana_missing", 0)
 
-    # --- Découverte passive (robots, sitemap, JS, crawl intégré) ---
-    if args.discover or args.extract_js or args.crawl:
+    if g("discover") or g("extract_js") or g("crawl"):
         for base in list(urls):
-            if args.discover:
+            if g("discover"):
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
-                discovered.extend(paths)
+                discovered += paths
                 for sm in sitemaps:
-                    discovered.extend(discovery.fetch_sitemap_urls(sm, user_agent=ua))
-                discovered.extend(
-                    discovery.fetch_sitemap_urls(
-                        base.rstrip("/") + "/sitemap.xml", user_agent=ua
-                    )
-                )
-            if args.extract_js:
-                discovered.extend(discovery.extract_js_endpoints(base, user_agent=ua))
-            if args.crawl:
-                discovered.extend(
-                    discovery.crawl(base, max_depth=args.crawl_depth,
-                                    max_pages=args.max_pages, user_agent=ua)
-                )
+                    discovered += discovery.fetch_sitemap_urls(sm, user_agent=ua)
+                discovered += discovery.fetch_sitemap_urls(
+                    base.rstrip("/") + "/sitemap.xml", user_agent=ua)
+            if g("extract_js"):
+                discovered += discovery.extract_js_endpoints(base, user_agent=ua)
+            if g("crawl"):
+                discovered += discovery.crawl(
+                    base, max_depth=g("crawl_depth") or 2,
+                    max_pages=g("max_pages") or 100, user_agent=ua)
+        note("discover", len(discovered))
 
-    # --- Archives : Common Crawl + Wayback ---
-    if args.common_crawl or args.wayback:
-        for domain in _domains_for_discovery(args, urls):
-            if args.common_crawl:
-                discovered.extend(
-                    discovery.fetch_common_crawl_urls(
-                        domain, date=args.cc_date, user_agent=ua
-                    )
-                )
-            if args.wayback:
-                discovered.extend(discovery.fetch_wayback_urls(domain, user_agent=ua))
+    if g("common_crawl") or g("wayback"):
+        domains = ([g("cc_domain")] if g("cc_domain")
+                   else _domains_from_urls(urls))
+        for domain in domains:
+            if g("common_crawl"):
+                discovered += discovery.fetch_common_crawl_urls(
+                    domain, date=g("cc_date") or "latest", user_agent=ua)
+            if g("wayback"):
+                discovered += discovery.fetch_wayback_urls(domain, user_agent=ua)
+        note("archives", len(discovered))
 
-    # --- Génération de variantes (chemins/wordlist, patterns, extensions…) ---
     variations = generate_all_variations(
         urls,
-        paths=args.paths,
-        keys=args.keys,
-        patterns=args.patterns,
-        smtp=args.smtp,
-        depth=args.depth,
-        api_key=args.api_key,
-        extended=args.extended,
-        extensions=args.extensions,
-        custom_paths=custom_paths,
-        custom_keys=custom_keys,
-        custom_patterns=custom_patterns,
-        custom_extensions=custom_extensions,
-        patterns_config=args.patterns_config,
+        paths=g("paths"), keys=g("keys"), patterns=g("patterns"),
+        smtp=g("smtp"), depth=g("depth") or DEFAULT_DEPTH, api_key=g("api_key"),
+        extended=g("extended"), extensions=g("extensions"),
+        custom_paths=custom_paths, custom_keys=custom_keys,
+        custom_patterns=custom_patterns, custom_extensions=custom_extensions,
+        patterns_config=g("patterns_config"),
     )
 
-    # Agrège : seeds + URL découvertes + variantes générées.
     variations = sorted(set(variations) | set(discovered) | set(urls))
-
-    if args.filter_type:
-        variations = filter_variations(variations, args.filter_type)
-    if args.deduplicate:
+    if g("filter_type"):
+        variations = filter_variations(variations, g("filter_type"))
+    if g("deduplicate"):
         variations = deduplicate_urls(variations)
+    note("generated", len(variations))
+    return variations
 
+
+def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
+    """Pipeline complet réutilisable (CLI + web) : liste -> validation -> ranking.
+
+    Renvoie {"urls": [...], "results": {url: {...}} | None, "sites": [...]}.
+    """
+    urls = build_url_list(settings, progress=progress)
+    results = None
+    if settings.get("validate") and urls:
+        if progress:
+            progress("validating", len(urls))
+        if settings.get("async_mode") and validation.async_available():
+            results = validation.validate_urls_async(
+                urls, timeout=settings.get("validate_timeout", 5),
+                concurrency=settings.get("async_concurrency", 100),
+                user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
+                verify_tls=settings.get("verify_tls", True),
+            )
+        else:
+            results = validation.validate_urls(
+                urls, timeout=settings.get("validate_timeout", 5),
+                threads=settings.get("threads", 10),
+                delay=settings.get("delay", 0.0),
+                user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
+                verify_tls=settings.get("verify_tls", True),
+            )
+    sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
+    return {"urls": urls, "results": results, "sites": sites}
+
+
+def _settings_from_args(args) -> Dict[str, Any]:
+    """Construit le dict de settings du pipeline depuis les arguments CLI."""
+    return {
+        "input_file": args.input,
+        "tranco": args.tranco, "tranco_top": args.tranco_top,
+        "config": args.config, "wordlist": args.wordlist,
+        "paths_list": args.paths_list, "keys_list": args.keys_list,
+        "patterns_list": args.patterns_list, "patterns_config": args.patterns_config,
+        "katana": args.katana, "katana_bin": args.katana_bin,
+        "katana_depth": args.katana_depth,
+        "discover": args.discover, "extract_js": args.extract_js,
+        "crawl": args.crawl, "crawl_depth": args.crawl_depth, "max_pages": args.max_pages,
+        "common_crawl": args.common_crawl, "wayback": args.wayback,
+        "cc_domain": args.cc_domain, "cc_date": args.cc_date,
+        "paths": args.paths, "keys": args.keys, "patterns": args.patterns,
+        "smtp": args.smtp, "api_key": args.api_key, "extensions": args.extensions,
+        "extended": args.extended, "depth": args.depth,
+        "filter_type": args.filter_type, "deduplicate": args.deduplicate,
+        "validate": args.validate, "validate_timeout": args.validate_timeout,
+        "threads": args.threads, "delay": args.delay,
+        "user_agent": args.user_agent, "verify_tls": not args.no_verify_tls,
+        "async_mode": args.async_mode, "async_concurrency": args.async_concurrency,
+        "rank": args.rank_sites,
+    }
+
+
+def _print_ranking(sites: List[Dict[str, Any]], top: int = 15) -> None:
+    print("\nSites par probabilité d'exposition (SMTP/clés) :", file=sys.stderr)
+    if not sites:
+        print("  (activez --validate pour classer les sites)", file=sys.stderr)
+        return
+    for s in sites[:top]:
+        hits = (" — " + ", ".join(s["hits"])) if s["hits"] else ""
+        print(f"  [{s['score']:>3}] {s['domain']}  ({s['live']}/{s['total']} live){hits}",
+              file=sys.stderr)
+
+
+def main() -> None:
+    """Main entry point."""
+    args = parse_args()
+
+    if args.serve:
+        import webapp
+        webapp.serve(host=args.serve_host, port=args.serve_port)
+        return
+
+    if not args.output:
+        print("erreur : -o/--output requis (ou utilisez --serve pour l'interface web)",
+              file=sys.stderr)
+        return
+
+    settings = _settings_from_args(args)
     output_path = Path(args.output)
 
-    # --- Reprise : ignore les URL déjà présentes dans la sortie existante ---
+    # Chemin streaming NDJSON (threads) : on garde reprise + écriture au fil de l'eau.
+    if args.validate and output_path.suffix == ".ndjson" and not args.async_mode:
+        variations = build_url_list(settings)
+        if args.resume and output_path.exists():
+            done = _load_done_urls(output_path)
+            variations = [u for u in variations if u not in done]
+        results = _validate_stream_ndjson(variations, args)
+        sites = ranking.site_scores(results) if args.rank_sites else []
+        live = sum(1 for r in results.values() if r.get("valid"))
+        print(f"Generated {len(variations)} URLs to {args.output} | {live} live")
+        if args.rank_sites:
+            _print_ranking(sites)
+        return
+
+    # Reprise pour les sorties non-streaming
     if args.resume and output_path.exists() and output_path.suffix in (".txt", ".ndjson"):
         done = _load_done_urls(output_path)
-        if done:
-            variations = [u for u in variations if u not in done]
+        settings["_resume_done"] = done
 
-    # --- Validation de vivacité (optionnelle) ---
-    results = None
-    streamed = False
-    if args.validate:
-        if output_path.suffix == ".ndjson" and not args.async_mode:
-            results = _validate_stream_ndjson(variations, args)
-            streamed = True
-        elif args.async_mode:
-            if validation.async_available():
-                results = validation.validate_urls_async(
-                    variations, timeout=args.validate_timeout,
-                    concurrency=args.async_concurrency, user_agent=args.user_agent,
-                    verify_tls=not args.no_verify_tls,
-                )
-            else:
-                print("aiohttp absent : bascule sur le backend threads.")
-        if args.validate and results is None:
-            results = validation.validate_urls(
-                variations, timeout=args.validate_timeout, threads=args.threads,
-                delay=args.delay, user_agent=args.user_agent,
-                verify_tls=not args.no_verify_tls,
-            )
+    out = run_pipeline(settings)
+    variations = out["urls"]
+    if settings.get("_resume_done"):
+        variations = [u for u in variations if u not in settings["_resume_done"]]
+    results = out["results"]
 
-    if not streamed:
-        if output_path.suffix == ".tsv":
-            export_to_tsv(variations, args.output, results=results)
-        elif output_path.suffix == ".json":
-            export_to_json(variations, args.output, results=results)
-        elif output_path.suffix == ".ndjson":
-            export_to_ndjson(variations, args.output, results=results)
-        elif output_path.suffix == ".html":
-            export_to_html(variations, args.output, results=results)
-        else:
-            export_to_txt(variations, args.output)
+    if output_path.suffix == ".tsv":
+        export_to_tsv(variations, args.output, results=results)
+    elif output_path.suffix == ".json":
+        export_to_json(variations, args.output, results=results)
+    elif output_path.suffix == ".ndjson":
+        export_to_ndjson(variations, args.output, results=results)
+    elif output_path.suffix == ".html":
+        export_to_html(variations, args.output, results=results)
+    else:
+        export_to_txt(variations, args.output)
 
     msg = f"Generated {len(variations)} URLs to {args.output}"
     if results:
         live = sum(1 for r in results.values() if r.get("valid"))
         msg += f" | {live} live"
     print(msg)
+    if args.rank_sites:
+        _print_ranking(out["sites"])
 
 
 def _load_done_urls(output_path: Path) -> set:

@@ -4,6 +4,8 @@ generate_urls.py - CLI tool to generate URL variations from inputs.
 
 Supports parsing .txt files, generating paths, keys, patterns, and extensions,
 and exporting results to .txt, TSV, JSON, NDJSON, or HTML files.
+
+Enhanced with Tranco, Common Crawl, and Katana integration.
 """
 
 import argparse
@@ -14,11 +16,26 @@ import sys
 from pathlib import Path
 from typing import List, Set, Tuple, Dict, Any, Optional
 from urllib.parse import urlparse, urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+import logging
 
 import requests
 from jinja2 import Template
 
 from generators import from_paths, from_keys, from_patterns, extensions
+from generators.from_tranco import fetch_tranco_list, filter_tranco_by_region_category
+from generators.from_commoncrawl import fetch_cc_urls, paginate_cc_index
+from generators.from_katana import run_katana, parse_katana_output
+from generators.enrichment import calculate_enriched_criticality, tag_source_metadata
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -195,9 +212,34 @@ Examples:
         help="Enable intelligent deduplication of generated URLs",
     )
     parser.add_argument(
-        "--common-crawl",
+        "--tranco",
         action="store_true",
-        help="Integrate Common Crawl Index API for discovered URLs",
+        help="Fetch and integrate Tranco Top 1M (or custom list)",
+    )
+    parser.add_argument(
+        "--tranco-region",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Filter Tranco list by region (e.g., US, EU, FR)",
+    )
+    parser.add_argument(
+        "--tranco-category",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Filter Tranco list by category (e.g., ecommerce, social, finance)",
+    )
+    parser.add_argument(
+        "--tranco-rank-max",
+        type=int,
+        default=100000,
+        help="Maximum rank for Tranco domains (default: 100000)",
+    )
+    parser.add_argument(
+        "--cc",
+        action="store_true",
+        help="Query Common Crawl Index API for discovered URLs",
     )
     parser.add_argument(
         "--cc-domain",
@@ -210,6 +252,72 @@ Examples:
         type=str,
         default="latest",
         help="Snapshot date for Common Crawl (e.g., 2023-20, latest)",
+    )
+    parser.add_argument(
+        "--cc-filter",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Filter CC results (e.g., https, html, api)",
+    )
+    parser.add_argument(
+        "--katana",
+        action="store_true",
+        help="Run Katana crawler and integrate results",
+    )
+    parser.add_argument(
+        "--katana-flags",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Katana flags (e.g., -d 3 -ef json -eflag d)",
+    )
+    parser.add_argument(
+        "--katana-seed",
+        type=str,
+        default=None,
+        help="Seed URL(s) for Katana (comma-separated)",
+    )
+    parser.add_argument(
+        "--katana-mode",
+        type=str,
+        choices=["crawl", "js", "seed"],
+        default="crawl",
+        help="Katana mode: crawl, js, or seed",
+    )
+    parser.add_argument(
+        "--katana-output",
+        type=str,
+        default=None,
+        help="Katana output file (if not specified, uses temp file)",
+    )
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Enable parallel processing (threads, async)",
+    )
+    parser.add_argument(
+        "--cache",
+        action="store_true",
+        help="Enable caching (JSON/SQLite) for results",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=str,
+        default=".generate_urls_cache",
+        help="Directory for cache files (default: .generate_urls_cache)",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=".generate_urls.yml",
+        help="Path to YAML config file (default: .generate_urls.yml)",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=".env",
+        help="Path to .env file for API keys (default: .env)",
     )
 
     return parser.parse_args()
@@ -481,6 +589,19 @@ def generate_all_variations(
     custom_keys: List[str] = None,
     custom_patterns: List[str] = None,
     patterns_config: str = None,
+    tranco: bool = False,
+    tranco_region: List[str] = None,
+    tranco_category: List[str] = None,
+    tranco_rank_max: int = 100000,
+    cc: bool = False,
+    cc_domain: str = None,
+    cc_date: str = "latest",
+    cc_filter: List[str] = None,
+    katana: bool = False,
+    katana_flags: List[str] = None,
+    katana_seed: str = None,
+    katana_mode: str = "crawl",
+    katana_output: str = None,
 ) -> List[str]:
     """Generate all URL variations based on options."""
     all_variations: Set[str] = set()
@@ -512,7 +633,52 @@ def generate_all_variations(
     ext_variations = generate_extension_variations(urls)
     all_variations.update(ext_variations)
 
+    # Tranco integration
+    if tranco or extended:
+        tranco_urls = fetch_tranco_list(
+            region=tranco_region, category=tranco_category, rank_max=tranco_rank_max
+        )
+        all_variations.update(tranco_urls)
+
+    # Common Crawl integration
+    if cc or extended:
+        if cc_domain:
+            cc_urls = fetch_common_crawl_urls(cc_domain, date=cc_date)
+            if cc_filter:
+                cc_urls = filter_cc_results(cc_urls, cc_filter)
+            all_variations.update(cc_urls)
+
+    # Katana integration
+    if katana or extended:
+        katana_urls = run_katana(
+            seed=katana_seed,
+            flags=katana_flags,
+            mode=katana_mode,
+            output=katana_output,
+        )
+        all_variations.update(katana_urls)
+
     return sorted(list(all_variations))
+
+
+def filter_cc_results(urls: List[str], filters: List[str]) -> List[str]:
+    """Filter Common Crawl URLs by criteria (https, html, api)."""
+    filtered = []
+    for url in urls:
+        url_lower = url.lower()
+        if "https" in filters and url.startswith("https://"):
+            filtered.append(url)
+        elif "http" in filters and url.startswith("http://"):
+            filtered.append(url)
+        elif "html" in filters and "/html" in url_lower:
+            filtered.append(url)
+        elif "api" in filters and any(
+            x in url_lower for x in ["/api", "/v1", "/v2", "/graphql"]
+        ):
+            filtered.append(url)
+        elif "json" in filters and ".json" in url_lower:
+            filtered.append(url)
+    return filtered
 
 
 def filter_variations(
@@ -558,7 +724,14 @@ def export_to_tsv(variations: List[str], output_path: str) -> None:
                 url_type = "extension"
             elif any(key in url for key in ["key=", "token=", "auth="]):
                 url_type = "key-exposed"
-            writer.writerow([url, url_type, "generate_urls"])
+            source = "generate_urls"
+            if "tranco" in url:
+                source = "tranco"
+            elif "commoncrawl" in url:
+                source = "commoncrawl"
+            elif "katana" in url:
+                source = "katana"
+            writer.writerow([url, url_type, source])
 
 
 def export_to_json(variations: List[str], output_path: str) -> None:
@@ -567,6 +740,8 @@ def export_to_json(variations: List[str], output_path: str) -> None:
         {
             "url": url,
             "criticality": calculate_criticality(url),
+            "enriched_criticality": calculate_enriched_criticality(url),
+            "source": tag_source_metadata(url),
         }
         for url in variations
     ]
@@ -583,6 +758,8 @@ def export_to_ndjson(variations: List[str], output_path: str) -> None:
                     {
                         "url": url,
                         "criticality": calculate_criticality(url),
+                        "enriched_criticality": calculate_enriched_criticality(url),
+                        "source": tag_source_metadata(url),
                     }
                 )
                 + "\n"
@@ -625,14 +802,18 @@ def export_to_html(
             <tr>
                 <th>URL</th>
                 <th>Criticality</th>
+                <th>Enriched Criticality</th>
+                <th>Source</th>
                 <th>Status</th>
             </tr>
         </thead>
         <tbody>
             {% for item in items %}
-            <tr class="{% if item.criticality >= 70 %}critical{% elif item.criticality >= 50 %}high{% elif item.criticality >= 30 %}medium{% else %}low{% endif %}">
+            <tr class="{% if item.enriched_criticality >= 70 %}critical{% elif item.enriched_criticality >= 50 %}high{% elif item.enriched_criticality >= 30 %}medium{% else %}low{% endif %}">
                 <td>{{ item.url }}</td>
                 <td>{{ item.criticality }}</td>
+                <td>{{ item.enriched_criticality }}</td>
+                <td>{{ item.source }}</td>
                 <td>{{ item.status or 'N/A' }}</td>
             </tr>
             {% endfor %}
@@ -647,6 +828,8 @@ def export_to_html(
         {
             "url": url,
             "criticality": calculate_criticality(url),
+            "enriched_criticality": calculate_enriched_criticality(url),
+            "source": tag_source_metadata(url),
             "status": "OK",
         }
         for url in variations
@@ -660,7 +843,7 @@ def export_to_html(
     html = template.render(
         total=len(items),
         avg_criticality=int(
-            sum(item["criticality"] for item in items) / len(items)
+            sum(item["enriched_criticality"] for item in items) / len(items)
         )
         if items
         else 0,
@@ -680,7 +863,7 @@ def main() -> None:
     urls = read_urls(args.input)
 
     # Optionally fetch from Common Crawl
-    if args.common_crawl and args.cc_domain:
+    if args.cc and args.cc_domain:
         cc_urls = fetch_common_crawl_urls(
             args.cc_domain, date=args.cc_date
         )
@@ -700,6 +883,19 @@ def main() -> None:
         custom_keys=args.keys_list,
         custom_patterns=args.patterns_list,
         patterns_config=args.patterns_config,
+        tranco=args.tranco,
+        tranco_region=args.tranco_region,
+        tranco_category=args.tranco_category,
+        tranco_rank_max=args.tranco_rank_max,
+        cc=args.cc,
+        cc_domain=args.cc_domain,
+        cc_date=args.cc_date,
+        cc_filter=args.cc_filter,
+        katana=args.katana,
+        katana_flags=args.katana_flags,
+        katana_seed=args.katana_seed,
+        katana_mode=args.katana_mode,
+        katana_output=args.katana_output,
     )
 
     # Apply filtering

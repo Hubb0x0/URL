@@ -31,6 +31,8 @@ import requests
 DEFAULT_USER_AGENT = "url-generator/1.0 (+security-recon)"
 
 # URLs de téléchargement officielles (gratuites).
+# Tranco : URL permanente de la dernière liste (zip « rang,domaine », sans en-tête).
+TRANCO_URL = "https://tranco-list.eu/top-1m.csv.zip"
 DOMCOP_URL = "https://www.domcop.com/files/top/top10milliondomains.csv.zip"
 MAJESTIC_URL = "https://downloads.majestic.com/majestic_million.csv"
 UMBRELLA_URL = "https://s3-us-west-1.amazonaws.com/umbrella-static/top-1m.csv.zip"
@@ -126,6 +128,17 @@ def _download(url: str, dest: Path, timeout: int = 180,
     return dest
 
 
+def fetch_tranco(dest_dir="lists", timeout: int = 180,
+                 user_agent: str = DEFAULT_USER_AGENT) -> Path:
+    """Télécharge la dernière liste Tranco top-1M (zip « rang,domaine »).
+
+    Utilise l'URL permanente officielle : toujours la liste la plus récente,
+    aucun fichier à gérer. Écrit dans ``dest_dir``.
+    """
+    return _download(TRANCO_URL, Path(dest_dir) / "tranco-top-1m.csv.zip",
+                     timeout=timeout, user_agent=user_agent)
+
+
 def fetch_domcop(dest_dir="lists", timeout: int = 180,
                  user_agent: str = DEFAULT_USER_AGENT) -> Path:
     """Télécharge le DomCop Top 10M (zip) dans ``dest_dir``."""
@@ -153,7 +166,7 @@ def fetch_umbrella(dest_dir="lists", timeout: int = 180,
 
 # Table source -> (loader, fetcher) pour un câblage générique côté pipeline.
 RANKED_SOURCES = {
-    "tranco": (load_tranco, None),
+    "tranco": (load_tranco, fetch_tranco),
     "domcop": (load_domcop, fetch_domcop),
     "majestic": (load_majestic, fetch_majestic),
     "umbrella": (load_umbrella, fetch_umbrella),

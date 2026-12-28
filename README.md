@@ -37,6 +37,7 @@ d'avancement. (nécessite `flask`)
 ```bash
 python generate_urls.py -i urls.txt -o urls.txt          # un URL par ligne
 python generate_urls.py --tranco tranco.csv --tranco-top 1000 -o urls.txt
+python generate_urls.py --fetch-tranco --tranco-top 1000 -o urls.txt   # sans fichier à gérer
 ```
 
 Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
@@ -49,6 +50,7 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
 | `-i`, `--input FILE` | Fichier d'URL en entrée (une par ligne, `#` = commentaire) |
 | `--tranco FILE` | Liste Tranco (`rang,domaine`) utilisée comme domaines seeds |
 | `--tranco-top N` | Limite la liste Tranco aux N premiers rangs |
+| `--fetch-tranco` | Télécharge automatiquement la dernière liste Tranco top-1M (aucun fichier à gérer) ; à combiner avec `--tranco-top N` |
 | `--domcop FILE` | DomCop Top 10M (`Rank,Domain,Open Page Rank`), `.csv`/`.csv.zip` |
 | `--majestic FILE` | Majestic Million (`GlobalRank,TldRank,Domain,…`), `.csv` |
 | `--umbrella FILE` | Cisco Umbrella 1M (`rang,domaine`), `.csv`/`.csv.zip` |
@@ -59,6 +61,9 @@ Au moins une source de seeds est requise : `-i` (fichier d'URL), `--tranco`,
 > **Listes classées** : chaque source accepte un **fichier local** déjà
 > téléchargé *et/ou* un **téléchargement automatique** (`--fetch-*`). Formats
 > `.csv`, `.csv.gz`, `.csv.zip` gérés de façon transparente.
+> - **Tranco** : `--tranco fichier.csv` (+ `--tranco-top N`) prend les domaines
+>   comme seeds. Sans friction : `--fetch-tranco` récupère la dernière liste
+>   top-1M depuis l'URL permanente officielle (aucun fichier à gérer).
 > - **DomCop Top 10M** : CSV gratuit adossé à l'**Open PageRank** — usage libre
 >   **avec attribution** (<https://www.domcop.com/openpagerank/>).
 > - **Majestic Million** : CSV gratuit (<https://majestic.com/reports/majestic-million>).

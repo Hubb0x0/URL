@@ -262,6 +262,11 @@ Examples:
         default=0,
         help="Limit the Tranco list to the top N ranks (0 = all)",
     )
+    parser.add_argument(
+        "--fetch-tranco",
+        action="store_true",
+        help="Download the latest Tranco top-1M list automatically (into --fetch-dir); no file to manage. Use with --tranco-top N.",
+    )
 
     # --- Autres listes classées (seeds) : fichier local et/ou téléchargement ---
     parser.add_argument(
@@ -920,12 +925,26 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
     urls = list(g("seed_urls") or [])
     if g("input_file"):
         urls += read_urls(g("input_file"))
-    if g("tranco"):
-        urls += sources.load_tranco(g("tranco"), top_n=g("tranco_top") or 0)
-
-    # DomCop / Majestic / Umbrella : fichier local fourni et/ou téléchargement auto.
+    # Listes classées : fichier local fourni et/ou téléchargement auto.
     fetch_dir = g("fetch_dir") or "lists"
     list_top = g("list_top") or 0
+
+    # Tranco : fichier local et/ou téléchargement frictionless de la dernière liste.
+    tranco_path = g("tranco")
+    if g("fetch_tranco"):
+        try:
+            tranco_path = str(sources.fetch_tranco(fetch_dir, user_agent=ua))
+            note("fetch_tranco", 0)
+        except Exception:
+            note("fetch_tranco_failed", 0)
+            tranco_path = g("tranco")  # repli éventuel sur un fichier déjà fourni
+    if tranco_path:
+        try:
+            urls += sources.load_tranco(tranco_path, top_n=g("tranco_top") or 0)
+        except (OSError, ValueError, KeyError):
+            note("tranco_unreadable", 0)
+
+    # DomCop / Majestic / Umbrella : fichier local fourni et/ou téléchargement auto.
     for name in ("domcop", "majestic", "umbrella"):
         loader, fetcher = sources.RANKED_SOURCES[name]
         local = g(name)
@@ -1051,6 +1070,7 @@ def _settings_from_args(args) -> Dict[str, Any]:
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,
+        "fetch_tranco": args.fetch_tranco,
         "domcop": args.domcop, "majestic": args.majestic, "umbrella": args.umbrella,
         "fetch_domcop": args.fetch_domcop, "fetch_majestic": args.fetch_majestic,
         "fetch_umbrella": args.fetch_umbrella, "fetch_dir": args.fetch_dir,

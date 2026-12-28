@@ -73,6 +73,7 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "seed_urls": seeds,
         "tranco": (data.get("tranco") or "").strip() or None,
         "tranco_top": int(data.get("tranco_top") or 0),
+        "fetch_tranco": bool(data.get("fetch_tranco")),
         "domcop": (data.get("domcop") or "").strip() or None,
         "majestic": (data.get("majestic") or "").strip() or None,
         "umbrella": (data.get("umbrella") or "").strip() or None,
@@ -152,7 +153,7 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
             return jsonify(error="type de contenu invalide"), 400
         data = request.get_json(force=True, silent=True) or {}
         settings = _settings_from_form(data)
-        if not settings["seed_urls"] and not settings["tranco"] \
+        if not settings["seed_urls"] and not settings["tranco"] and not settings["fetch_tranco"] \
                 and not (settings["domcop"] or settings["majestic"] or settings["umbrella"]
                          or settings["fetch_domcop"] or settings["fetch_majestic"]
                          or settings["fetch_umbrella"]):
@@ -240,6 +241,7 @@ input.filter{max-width:240px;margin-bottom:8px}
       <input type="text" id="tranco" placeholder="chemin liste Tranco (.csv)">
       <input type="number" id="tranco_top" placeholder="top N" style="max-width:90px">
     </div>
+    <label class="chk"><input type="checkbox" id="fetch_tranco"> télécharger la dernière liste Tranco (aucun fichier à gérer ; utilise top N)</label>
 
     <h2>Listes classées</h2>
     <p class="hint">Chemin d'un fichier déjà téléchargé, ou coche « télécharger ».
@@ -315,7 +317,7 @@ input.filter{max-width:240px;margin-bottom:8px}
 let DATA={rows:[],sites:[]}, urlSort={c:2,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 async function launch(){
-  const ids=['seeds','tranco','tranco_top','domcop','majestic','umbrella','fetch_domcop',
+  const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
     'depth','validate','threads','timeout'];

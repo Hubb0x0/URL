@@ -63,6 +63,26 @@ def test_clean_domain_strips_scheme_and_path():
     assert sources._clean_domain('"example.org"') == "example.org"
 
 
+def test_fetch_tranco_url_and_destination(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_download(url, dest, **kw):
+        captured["url"] = url
+        captured["dest"] = str(dest)
+        return dest
+
+    monkeypatch.setattr(sources, "_download", fake_download)
+    out = sources.fetch_tranco(dest_dir=tmp_path)
+    assert captured["url"] == "https://tranco-list.eu/top-1m.csv.zip"
+    assert str(out).endswith("tranco-top-1m.csv.zip")
+
+
+def test_tranco_now_has_fetcher():
+    loader, fetcher = sources.RANKED_SOURCES["tranco"]
+    assert loader is sources.load_tranco
+    assert fetcher is sources.fetch_tranco
+
+
 def test_discovery_load_tranco_delegates(tmp_path):
     f = tmp_path / "t.csv"
     f.write_text("1,example.com\n", encoding="utf-8")

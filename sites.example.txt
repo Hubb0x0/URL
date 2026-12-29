@@ -1,0 +1,12 @@
+# sites.txt - TES cibles de veille, une par ligne.
+#
+# ⚠ IMPORTANT : mets ici UNIQUEMENT des sites que tu possèdes ou que tu es
+# explicitement autorisé à tester. La veille fait des requêtes actives.
+#
+# Copie ce fichier en « sites.txt » (le lanceur le fait pour toi au premier
+# lancement) puis remplace les exemples ci-dessous par tes domaines.
+#
+# Exemples (à supprimer) :
+# https://mon-site.fr
+# https://app.mon-site.fr
+# mon-autre-domaine.com

@@ -20,6 +20,18 @@ import generate_urls
 import validation
 import provenance
 
+# Modules de veille importés ICI (thread principal, au démarrage) et non dans
+# le thread du job : un premier import depuis un thread enfant interbloque le
+# verrou d'import de Python (import sentinel -> import generate_urls).
+try:
+    import monitor
+    import sentinel
+    import report as report_mod
+    import integrations
+    _VEILLE_OK = True
+except Exception:  # la veille est indispo, le générateur marche quand même
+    _VEILLE_OK = False
+
 try:
     from flask import Flask, request, jsonify, Response
     _FLASK = True
@@ -55,6 +67,7 @@ def _log_error(context: str, exc: BaseException) -> str:
         log = d / "erreurs.log"
         with log.open("a", encoding="utf-8") as f:
             f.write(f"\n===== {_dt.now().isoformat(timespec='seconds')} · {context} =====\n")
+            f.write(f"{type(exc).__name__}: {exc}\n")
             f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
         return str(log)
     except Exception:
@@ -64,7 +77,8 @@ def _log_error(context: str, exc: BaseException) -> str:
 def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict = None,
               scope: dict = None) -> str:
     """Écrit chaque scan sur le disque (results/scan-<horodatage>/) : plus besoin
-    d'exporter à la main. Renvoie le dossier créé. Ne lève jamais."""
+    d'exporter à la main. Renvoie le dossier créé. Ne lève jamais : un échec
+    d'écriture ne doit pas faire perdre le résultat déjà en mémoire."""
     import csv as _csv
     import json as _json
     from datetime import datetime as _dt
@@ -176,6 +190,7 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
         for u in out["urls"]:
             r = (out["results"] or {}).get(u, {})
             meta = provenance.enrich(u, pmap, r)
+            # Dans le périmètre autorisé pour la validation active ?
             in_scope = (not enforce) or (
                 generate_urls._registrable(urlparse(u).netloc) in scope_apexes)
             rows.append({
@@ -184,8 +199,9 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                 "status": r.get("status_code") or r.get("status") or "",
                 "valid": r.get("valid", None),
                 "final_url": r.get("final_url") if r.get("redirected") else "",
-                "state": meta["state"],
-                "provenance": meta["provenance"],
+                # Provenance / exhaustivité / fiabilité.
+                "state": meta["state"],              # live / known / dead
+                "provenance": meta["provenance"],    # observed / public / archive / guessed
                 "sources": meta["sources"],
                 "first_seen": meta["first_seen"],
                 "last_seen": meta["last_seen"],
@@ -214,6 +230,60 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
             )
     except Exception as e:  # ne jamais laisser le job pendre
         logp = _log_error("scan générateur", e)
+        with _LOCK:
+            _JOBS[job_id].update(done=True, error=f"{type(e).__name__}: {e}", log=logp)
+
+
+def _veille_cfg_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
+    targets = [s.strip() for s in (data.get("targets") or "").splitlines() if s.strip()]
+    try:
+        rate = max(0.0, float(data.get("rate", 1.0)))  # 0 explicite reste 0, pas 1.0
+    except (TypeError, ValueError):
+        rate = 1.0
+    return {
+        "targets": targets,
+        "rate": rate,
+        "discover": bool(data.get("discover")),
+        "nuclei": bool(data.get("nuclei")),
+    }
+
+
+def _run_veille_job(job_id: str, cfg: Dict[str, Any]) -> None:
+    # monitor/sentinel/report_mod/integrations sont importés en tête de module
+    # (thread principal) — jamais ici, pour ne pas interbloquer le verrou
+    # d'import depuis ce thread enfant.
+    def progress(stage, count):
+        with _LOCK:
+            _JOBS[job_id]["stage"] = stage
+            _JOBS[job_id]["count"] = count
+    try:
+        targets = [t for t in (sentinel._norm(x) for x in cfg["targets"]) if t]
+        if not targets:
+            raise ValueError("aucune cible valide")
+        if cfg["discover"]:
+            progress("discover", 0)
+            targets = sentinel.discover(targets, monitor.DEFAULT_USER_AGENT)
+        paths = sentinel.load_paths("wordlists/sensitive.txt")
+        store = monitor.SnapshotStore("state/sentinel-web.db")
+        result = monitor.run_monitor(
+            targets, paths, store, budget=monitor.Budget(),
+            rate=cfg["rate"], progress=lambda o, n: progress("probe", n))
+        changes = [{"kind": c.kind, "url": c.url, "detail": c.detail,
+                    "criticality": c.criticality} for c in result["changes"]]
+        nuclei = []
+        if cfg["nuclei"] and integrations.available("nuclei"):
+            live = sorted({monitor._origin(u) for u, f in result["findings"].items()
+                           if f["status"] and 200 <= f["status"] < 500})
+            progress("nuclei", len(live))
+            nuclei = integrations.run_nuclei(live)
+        rep = report_mod.write_report(result, len(targets), "reports/veille-web.html")
+        with _LOCK:
+            _JOBS[job_id].update(
+                done=True, kind="veille", changes=changes, nuclei=nuclei,
+                first_run=result["first_run"], stopped=result["stopped"],
+                budget=result["budget"], targets=len(targets), report=rep)
+    except Exception as e:  # ne jamais laisser le job pendre
+        logp = _log_error("veille", e)
         with _LOCK:
             _JOBS[job_id].update(done=True, error=f"{type(e).__name__}: {e}", log=logp)
 
@@ -324,6 +394,23 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
         threading.Thread(target=_run_job, args=(job_id, settings), daemon=True).start()
         return jsonify(job_id=job_id)
 
+    @app.route("/veille", methods=["POST"])
+    def veille():
+        if not _VEILLE_OK:
+            return jsonify(error="module de veille indisponible"), 500
+        if request.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return jsonify(error="type de contenu invalide"), 400
+        data = request.get_json(force=True, silent=True) or {}
+        cfg = _veille_cfg_from_form(data)
+        if not cfg["targets"]:
+            return jsonify(error="Aucune cible : saisissez au moins une URL/domaine autorisé."), 400
+        job_id = uuid.uuid4().hex
+        with _LOCK:
+            _prune_jobs()
+            _JOBS[job_id] = {"done": False, "stage": "start", "count": 0, "kind": "veille"}
+        threading.Thread(target=_run_veille_job, args=(job_id, cfg), daemon=True).start()
+        return jsonify(job_id=job_id)
+
     @app.route("/status/<job_id>")
     def status(job_id):
         with _LOCK:
@@ -352,7 +439,7 @@ def serve(host: str = "127.0.0.1", port: int = 8711) -> None:
 _PAGE = r"""<!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>URL — générateur de cibles</title>
+<title>URL-sentinel — veille + générateur</title>
 <style>
 :root{--bg:#0f1420;--panel:#171e2e;--line:#2a3550;--fg:#e6ecf7;--muted:#8da0c0;
 --acc:#4f8cff;--ok:#38c172;--bad:#e3576f;--warn:#f0ad4e}
@@ -389,9 +476,17 @@ td.u{font-family:ui-monospace,monospace;word-break:break-all}
 .exp a{color:var(--acc);font-size:12px;cursor:pointer;border:1px solid var(--line);padding:3px 9px;border-radius:7px}
 input.filter{max-width:240px;margin-bottom:8px}
 .hits{color:var(--warn);font-size:12px}
+.hidden{display:none!important}
+nav.tabs{display:flex;gap:4px;margin-left:auto}
+nav.tabs a{color:var(--muted);font-size:13px;padding:6px 12px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
+.sev{display:inline-block;border:1px solid;border-radius:20px;padding:1px 8px;font-size:11px;font-weight:600}
+.empty{color:var(--muted);text-align:center;padding:16px}
 </style></head><body>
-<header><h1>URL</h1><span class="sub">générateur / agrégateur de cibles — la détection va à clearkey</span></header>
-<div class="wrap">
+<header><h1>URL-sentinel</h1><span class="sub">veille de surface d'attaque + générateur</span>
+<nav class="tabs"><a id="tab-gen" class="on" onclick="showView('gen')">Générateur</a>
+<a id="tab-veille" onclick="showView('veille')">Veille</a></nav></header>
+<div class="wrap" id="view-gen">
   <div class="panel">
     <h2>Seeds</h2>
     <textarea id="seeds" placeholder="https://exemple.com&#10;https://api.exemple.com"></textarea>
@@ -510,6 +605,32 @@ input.filter{max-width:240px;margin-bottom:8px}
     </div>
   </div>
 </div>
+<div class="wrap hidden" id="view-veille">
+  <div class="panel">
+    <h2>Cibles à surveiller</h2>
+    <textarea id="v-targets" placeholder="https://mon-site.fr&#10;app.mon-site.fr"></textarea>
+    <p class="hint">⚠ Uniquement des sites que vous possédez ou êtes autorisé à tester.</p>
+    <h2>Profil</h2>
+    <label class="chk"><input type="radio" name="vprofil" value="rapide" checked onchange="vProfile(this.value)"> Rapide — chemins sensibles + diff</label>
+    <label class="chk"><input type="radio" name="vprofil" value="complet" onchange="vProfile(this.value)"> Complet — + découverte passive + nuclei</label>
+    <details class="adv"><summary>⚙ Options avancées (facultatif)</summary>
+      <label class="chk"><input type="checkbox" id="v-discover"> découverte passive (crt.sh + subfinder)</label>
+      <label class="chk"><input type="checkbox" id="v-nuclei"> nuclei (si installé)</label>
+      <h2>Politesse</h2>
+      <p class="hint">délai min. par hôte (secondes)</p>
+      <input type="number" id="v-rate" value="1" min="0" step="0.5">
+    </details>
+    <button id="v-go" onclick="launchVeille()">Lancer la veille</button>
+  </div>
+  <div class="main">
+    <div class="status" id="v-status">Prêt. Collez vos cibles autorisées, puis « Lancer la veille ».</div>
+    <div id="v-box" style="display:none">
+      <div class="sec"><h3>Changements depuis le dernier passage</h3></div>
+      <table id="v-tbl"><thead><tr>
+        <th>Type</th><th>URL</th><th>Détail</th><th>Sévérité</th></tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+</div>
 <script>
 let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{}}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
@@ -524,7 +645,56 @@ function applyProfile(p){
   document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';
   document.getElementById('depth').value = 1;  // pas de pagination /page/N par défaut
 }
-window.addEventListener('DOMContentLoaded',()=>applyProfile('complet'));
+window.addEventListener('DOMContentLoaded',()=>{applyProfile('complet');showView('gen');});
+
+// ---- Onglet Veille -------------------------------------------------------
+function showView(v){
+  document.getElementById('view-gen').classList.toggle('hidden',v!=='gen');
+  document.getElementById('view-veille').classList.toggle('hidden',v!=='veille');
+  document.getElementById('tab-gen').classList.toggle('on',v==='gen');
+  document.getElementById('tab-veille').classList.toggle('on',v==='veille');
+}
+function vProfile(p){const full=(p==='complet');setChk('v-discover',full);setChk('v-nuclei',full);}
+function vEsc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function vStatus(t){document.getElementById('v-status').textContent=t;}
+const VSTAGE={start:'démarrage…',discover:'découverte passive (crt.sh/subfinder)…',probe:'sondage des cibles…',nuclei:'nuclei…'};
+async function launchVeille(){
+  const body={targets:val('v-targets'),discover:val('v-discover'),nuclei:val('v-nuclei'),rate:val('v-rate')};
+  if(!body.targets.trim()){vStatus('⚠ Ajoutez au moins une cible.');return;}
+  document.getElementById('v-go').disabled=true; vStatus('Lancement…');
+  try{
+    const r=await fetch('/veille',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();
+    if(j.error){vStatus('⚠ '+j.error);document.getElementById('v-go').disabled=false;return;}
+    vpoll(j.job_id);
+  }catch(e){vStatus('⚠ '+e);document.getElementById('v-go').disabled=false;}
+}
+async function vpoll(id){
+  try{
+    const r=await fetch('/status/'+id);const j=await r.json();
+    if(!j.done){vStatus('… '+(VSTAGE[j.stage]||j.stage||'')+(j.count?' ('+j.count+')':''));setTimeout(()=>vpoll(id),500);return;}
+    document.getElementById('v-go').disabled=false;
+    if(j.error){vStatus('⚠ '+j.error+(j.log?('  •  détails : '+j.log):''));return;}
+    renderChanges(j);
+  }catch(e){vStatus('⚠ '+e);document.getElementById('v-go').disabled=false;}
+}
+function renderChanges(j){
+  const K={exposed:['🔴','#ff5c5c','exposé'],new:['🟠','#ffb84d','nouveau'],
+           status:['🔵','#5c9bff','statut'],content:['🟣','#c08cff','contenu'],gone:['⚪','#8a8f98','disparu']};
+  const ch=j.changes||[];
+  const head=j.first_run?('Première veille : référence enregistrée sur '+(j.targets||'?')+' cible(s).')
+    :(ch.length?(ch.length+' changement(s) depuis le dernier passage.'):'Aucun changement.');
+  const bud=j.budget?(' · '+j.budget.requests+' req, '+Math.round((j.budget.bytes||0)/1024)+' Ko'):'';
+  const rep=j.report?('  •  rapport : '+j.report):'';
+  vStatus(head+bud+(j.stopped?(' · ⚠ arrêté : '+j.stopped):'')+rep);
+  document.getElementById('v-box').style.display='block';
+  let rows=ch.map(c=>{const k=K[c.kind]||['•','#8a8f98',c.kind];
+    return '<tr><td>'+k[0]+' '+k[2]+'</td><td class="u">'+vEsc(c.url)+'</td><td>'+vEsc(c.detail)+
+      '</td><td><span class="sev" style="border-color:'+k[1]+';color:'+k[1]+'">'+c.criticality+'</span></td></tr>';}).join('');
+  (j.nuclei||[]).forEach(n=>{rows+='<tr><td>🧪 nuclei</td><td class="u">'+vEsc(n.url||'')+
+    '</td><td>'+vEsc(n.name||n.template||'')+'</td><td><span class="sev" style="border-color:#ff5c5c;color:#ff5c5c">'+vEsc(n.severity||'')+'</span></td></tr>';});
+  document.querySelector('#v-tbl tbody').innerHTML=rows||'<tr><td colspan="4" class="empty">Rien à signaler.</td></tr>';
+}
 async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',

@@ -1,0 +1,45 @@
+# Chemins à forte valeur pour la veille (fuite de config / secrets).
+# Volontairement COURT : la veille sonde peu de chemins, souvent, sur des
+# cibles autorisées — pas 1000 chemins au hasard. Un commentaire par #.
+.env
+.env.local
+.env.prod
+.env.production
+.env.backup
+.git/config
+.git/HEAD
+.git-credentials
+.svn/entries
+.hg/hgrc
+config.php.bak
+config.php~
+config.json
+config.yml
+config.yaml
+settings.py
+settings.json
+wp-config.php.bak
+wp-config.php~
+.aws/credentials
+.ssh/id_rsa
+.npmrc
+.dockercfg
+docker-compose.yml
+.htpasswd
+.htaccess.bak
+backup.sql
+backup.zip
+backup.tar.gz
+db.sql
+dump.sql
+database.sql
+.DS_Store
+phpinfo.php
+server-status
+actuator/env
+actuator/health
+debug.log
+error.log
+.vscode/sftp.json
+credentials.json
+secrets.json

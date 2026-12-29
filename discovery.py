@@ -116,6 +116,62 @@ def fetch_sitemap_urls(
     return urls
 
 
+def _wayback_cdx(
+    domain: str, timeout: int, user_agent: str, limit: int, fast_latest: bool
+) -> dict:
+    """Interroge la CDX de Wayback (une capture par URL) -> {url: timestamp8}.
+
+    ``fast_latest=False`` renvoie la capture la PLUS ANCIENNE par URL (ordre
+    chronologique + ``collapse=urlkey``) ; ``True`` ajoute ``fastLatest=true``
+    pour obtenir la capture la PLUS RÉCENTE. Échec silencieux -> dict vide.
+    """
+    api = (
+        "http://web.archive.org/cdx/search/cdx"
+        f"?url={domain}/*&output=json&fl=original,timestamp"
+        f"&collapse=urlkey&limit={limit}"
+    )
+    if fast_latest:
+        api += "&fastLatest=true"
+    out: dict = {}
+    try:
+        resp = requests.get(api, timeout=timeout, headers=_headers(user_agent))
+        rows = resp.json()
+        # La 1re ligne est l'en-tête (["original","timestamp"]).
+        for row in rows[1:]:
+            if row and row[0]:
+                ts = (row[1][:8] if len(row) > 1 and row[1] else "")
+                out[row[0]] = ts
+    except (requests.exceptions.RequestException, ValueError):
+        pass
+    return out
+
+
+def fetch_wayback_records(
+    domain: str,
+    timeout: int = 15,
+    user_agent: str = DEFAULT_USER_AGENT,
+    limit: int = 5000,
+) -> List[Tuple[str, str, str]]:
+    """URL historiques d'un domaine via la CDX de Wayback, AVEC dates.
+
+    Renvoie des triplets ``(url, first_seen, last_seen)`` au format ``AAAAMMJJ``
+    (8 chiffres, ou chaîne vide) : ``first_seen`` = capture la plus ANCIENNE,
+    ``last_seen`` = la plus RÉCENTE (seconde requête ``fastLatest``). Permet de
+    dater l'apparition ET de juger la FRAÎCHEUR d'une ressource d'archive. Échec
+    silencieux (liste vide) en cas d'erreur réseau ou de réponse illisible.
+    """
+    first = _wayback_cdx(domain, timeout, user_agent, limit, fast_latest=False)
+    if not first:
+        return []
+    # La 2e requête (plus récente) est un bonus : si elle échoue, last = first.
+    last = _wayback_cdx(domain, timeout, user_agent, limit, fast_latest=True)
+    records: List[Tuple[str, str, str]] = []
+    for url, f_ts in first.items():
+        l_ts = last.get(url, "") or f_ts
+        records.append((url, f_ts, l_ts))
+    return records
+
+
 def fetch_wayback_urls(
     domain: str,
     timeout: int = 15,
@@ -123,21 +179,8 @@ def fetch_wayback_urls(
     limit: int = 5000,
 ) -> List[str]:
     """Récupère les URL connues d'un domaine via la CDX API de Wayback Machine."""
-    api = (
-        "http://web.archive.org/cdx/search/cdx"
-        f"?url={domain}/*&output=json&fl=original&collapse=urlkey&limit={limit}"
-    )
-    urls: List[str] = []
-    try:
-        resp = requests.get(api, timeout=timeout, headers=_headers(user_agent))
-        rows = resp.json()
-        # La 1re ligne est l'en-tête (["original"]).
-        for row in rows[1:]:
-            if row and row[0]:
-                urls.append(row[0])
-    except (requests.exceptions.RequestException, ValueError):
-        pass
-    return urls
+    return [u for u, _, _ in fetch_wayback_records(
+        domain, timeout=timeout, user_agent=user_agent, limit=limit)]
 
 
 def fetch_common_crawl_urls(
@@ -293,29 +336,60 @@ def fetch_crtsh_hosts(
     les entrées hors du domaine demandé sont ignorés. Échec silencieux (liste
     vide) en cas d'erreur réseau ou de réponse illisible.
     """
+    hosts, _ = fetch_crtsh(domain, timeout=timeout, user_agent=user_agent, limit=limit)
+    return hosts
+
+
+def fetch_crtsh(
+    domain: str,
+    timeout: int = 30,
+    user_agent: str = DEFAULT_USER_AGENT,
+    limit: int = 5000,
+    max_cert_groups: int = 400,
+) -> Tuple[List[str], List[List[str]]]:
+    """crt.sh en une passe : hôtes du domaine ET groupes de SAN par certificat.
+
+    Renvoie ``(hosts, cert_groups)`` :
+      - ``hosts`` : URL ``https://hôte`` du domaine demandé (comme avant) ;
+      - ``cert_groups`` : pour chaque certificat couvrant PLUSIEURS hôtes, la
+        liste de ses hôtes (SAN), *y compris hors du domaine demandé*. C'est le
+        signal clé de corrélation : un seul certificat couvrant ``mpstore.ro``
+        ET ``mp.cz`` prouve un lien, même sans IP commune. Les wildcards et
+        entrées illisibles sont ignorés. Échec silencieux (listes vides).
+    """
     domain = (domain or "").strip().lower().rstrip(".")
     if not domain:
-        return []
+        return [], []
     api = f"https://crt.sh/?q=%25.{domain}&output=json"
     hosts = set()
+    cert_groups: List[List[str]] = []
     try:
         resp = requests.get(api, timeout=timeout, headers=_headers(user_agent))
         if resp.status_code >= 400:
-            return []
+            return [], []
         data = resp.json()
     except (requests.exceptions.RequestException, ValueError):
-        return []
+        return [], []
     if not isinstance(data, list):
-        return []
+        return [], []
+    seen_groups = set()
     for entry in data:
         if not isinstance(entry, dict):
             continue
+        san = set()
         for name in str(entry.get("name_value", "")).splitlines():
             name = name.strip().lower().rstrip(".")
-            if not name or name.startswith("*.") or " " in name:
+            if not name or name.startswith("*.") or " " in name or "." not in name:
                 continue
+            san.add(name)
             if name == domain or name.endswith("." + domain):
                 hosts.add(name)
+        # Un certificat couvrant plusieurs hôtes DISTINCTS = indice de lien.
+        if len(san) > 1 and len(cert_groups) < max_cert_groups:
+            key = frozenset(san)
+            if key not in seen_groups:
+                seen_groups.add(key)
+                cert_groups.append(sorted(san))
         if len(hosts) >= limit:
             break
-    return [f"https://{h}" for h in sorted(hosts)]
+    return [f"https://{h}" for h in sorted(hosts)], cert_groups

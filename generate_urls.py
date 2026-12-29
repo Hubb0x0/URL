@@ -22,6 +22,7 @@ import validation
 import katana
 import ranking
 import sources
+import provenance
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -999,16 +1000,31 @@ def _registrable(netloc: str) -> str:
     return ".".join(labels[-2:])
 
 
-def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
+def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
+                   cert_links_out=None, scope_out=None) -> List[str]:
     """Construit la liste d'URL agrégée (seeds + katana + passif + variantes).
 
     `settings` est un dict (voir _settings_from_args pour les clés). `progress`,
     s'il est fourni, est appelé progress(stage: str, count: int) à chaque étape.
+    `prov_map`, s'il est fourni, est une carte de provenance (voir module
+    ``provenance``) remplie au passage : chaque URL y est étiquetée par sa
+    source (seed, crawl, wayback, crtsh…). N'altère pas la liste renvoyée.
+    `cert_links_out`, s'il est fourni (liste), reçoit les groupes d'hôtes
+    couverts par un même certificat (crt.sh) -> signal de corrélation.
+    `scope_out`, s'il est fourni (set), reçoit les apex des cibles DÉCLARÉES
+    par l'opérateur (seeds + fichier + listes classées), capturés AVANT toute
+    découverte -> c'est le périmètre autorisé pour la validation active.
     Pas de validation ni d'écriture de fichier ici.
     """
     def note(stage, count):
         if progress:
             progress(stage, count)
+
+    def add(urls_list, source):
+        """Ajoute à `discovered` et étiquette la provenance (si demandée)."""
+        discovered.extend(urls_list)
+        if prov_map is not None:
+            provenance.tag_many(prov_map, urls_list, source)
 
     g = settings.get
     custom_paths = g("paths_list")
@@ -1079,15 +1095,23 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
     note("seeds", len(urls))
     if not urls:
         return []
+    if prov_map is not None:
+        provenance.tag_many(prov_map, urls, "seed")
+    # Périmètre autorisé = apex des cibles déclarées, AVANT la découverte.
+    if scope_out is not None:
+        for s in urls:
+            apex = _registrable(urlparse(s).netloc)
+            if apex:
+                scope_out.add(apex)
 
     discovered: List[str] = []
 
     if g("katana"):
         if katana.available(g("katana_bin") or "katana"):
-            discovered += katana.run(
+            add(katana.run(
                 urls, depth=g("katana_depth") or 2,
                 concurrency=g("threads") or 10, binary=g("katana_bin") or "katana",
-            )
+            ), "katana")
             note("katana", len(discovered))
         else:
             note("katana_missing", 0)
@@ -1101,19 +1125,19 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
             if g("discover"):
                 note("discover", len(discovered))
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
-                discovered += paths
+                add(paths, "robots")
                 for sm in sitemaps:
-                    discovered += discovery.fetch_sitemap_urls(sm, user_agent=ua)
-                discovered += discovery.fetch_sitemap_urls(
-                    base.rstrip("/") + "/sitemap.xml", user_agent=ua)
+                    add(discovery.fetch_sitemap_urls(sm, user_agent=ua), "sitemap")
+                add(discovery.fetch_sitemap_urls(
+                    base.rstrip("/") + "/sitemap.xml", user_agent=ua), "sitemap")
             if g("extract_js"):
                 note("extract_js", len(discovered))
-                discovered += discovery.extract_js_endpoints(base, user_agent=ua)
+                add(discovery.extract_js_endpoints(base, user_agent=ua), "js")
             if g("crawl"):
                 note("crawl", len(discovered))
-                discovered += discovery.crawl(
+                add(discovery.crawl(
                     base, max_depth=g("crawl_depth") or 2,
-                    max_pages=g("max_pages") or 100, user_agent=ua)
+                    max_pages=g("max_pages") or 100, user_agent=ua), "crawl")
         note("discover_done", len(discovered))
 
     if g("common_crawl") or g("wayback") or g("crt_sh"):
@@ -1126,17 +1150,30 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
             # domaine en cours avant chaque appel.
             if g("common_crawl"):
                 note("common_crawl", len(discovered))
-                discovered += discovery.fetch_common_crawl_urls(
-                    domain, date=g("cc_date") or "latest", user_agent=ua)
+                add(discovery.fetch_common_crawl_urls(
+                    domain, date=g("cc_date") or "latest", user_agent=ua),
+                    "commoncrawl")
             if g("wayback"):
                 note("wayback", len(discovered))
-                discovered += discovery.fetch_wayback_urls(domain, user_agent=ua)
+                # Variante AVEC dates : « première vue » ET « dernière vue »
+                # (fraîcheur) de chaque URL d'archive.
+                records = discovery.fetch_wayback_records(domain, user_agent=ua)
+                wb_urls = [u for u, _, _ in records]
+                discovered.extend(wb_urls)
+                if prov_map is not None:
+                    for u, first_ts, last_ts in records:
+                        provenance.tag(prov_map, u, "wayback",
+                                       first_seen=first_ts or None,
+                                       last_seen=last_ts or None)
             if g("crt_sh"):
                 base = _registrable(domain)
                 if base and base not in crt_seen:
                     crt_seen.add(base)
                     note("crtsh", len(discovered))
-                    discovered += discovery.fetch_crtsh_hosts(base, user_agent=ua)
+                    crt_hosts, crt_groups = discovery.fetch_crtsh(base, user_agent=ua)
+                    add(crt_hosts, "crtsh")
+                    if cert_links_out is not None:
+                        cert_links_out.extend(crt_groups)
         note("archives", len(discovered))
 
     variations = generate_all_variations(
@@ -1148,6 +1185,10 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
         custom_patterns=custom_patterns, custom_extensions=custom_extensions,
         patterns_config=g("patterns_config"),
     )
+    if prov_map is not None:
+        # Les variantes fabriquées sont « devinées » : on les étiquette avant la
+        # fusion (une URL peut aussi être découverte/seed -> sources cumulées).
+        provenance.tag_many(prov_map, variations, "generated")
 
     variations = sorted(set(variations) | set(discovered) | set(urls))
     if g("filter_type"):
@@ -1161,17 +1202,38 @@ def build_url_list(settings: Dict[str, Any], progress=None) -> List[str]:
 def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     """Pipeline complet réutilisable (CLI + web) : liste -> validation -> ranking.
 
-    Renvoie {"urls": [...], "results": {url: {...}} | None, "sites": [...]}.
+    Renvoie {"urls", "results", "sites", "provenance", "inventaire", "clusters"}.
+    - provenance : {url -> {sources, first_seen, last_seen}} (d'où vient l'URL) ;
+    - inventaire : totaux par état (live/known/dead) et par niveau de provenance ;
+    - clusters   : regroupement des domaines par organisation probable.
     """
-    urls = build_url_list(settings, progress=progress)
+    pmap = provenance.new_map()
+    cert_links: List[Any] = []
+    scope_apexes: Set[str] = set()
+    urls = build_url_list(settings, progress=progress, prov_map=pmap,
+                          cert_links_out=cert_links, scope_out=scope_apexes)
+    # Apex explicitement autorisés en plus (engagement élargi déclaré par l'opérateur).
+    for extra in (settings.get("scope_extra") or []):
+        ap = _registrable(urlparse(ensure_scheme(extra)).netloc)
+        if ap:
+            scope_apexes.add(ap)
+    # La validation ACTIVE (requêtes HTTP vers les cibles) reste cadrée sur le
+    # périmètre autorisé : les hôtes tiers ramenés par la découverte sont
+    # inventoriés passivement (listés, corrélés, datés) mais PAS sondés.
+    scope_enforce = bool(settings.get("scope_enforce", True)) and bool(scope_apexes)
+    in_scope = (
+        {u for u in urls if _registrable(urlparse(u).netloc) in scope_apexes}
+        if scope_enforce else set(urls)
+    )
     results = None
     if settings.get("validate") and urls:
+        targets = sorted(in_scope) if scope_enforce else urls
         if progress:
-            progress("validating", len(urls))
+            progress("validating", len(targets))
         calibrate = settings.get("calibrate", True)
         if settings.get("async_mode") and validation.async_available():
             results = validation.validate_urls_async(
-                urls, timeout=settings.get("validate_timeout", 5),
+                targets, timeout=settings.get("validate_timeout", 5),
                 concurrency=settings.get("async_concurrency", 100),
                 user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
                 verify_tls=settings.get("verify_tls", True),
@@ -1179,7 +1241,7 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
             )
         else:
             results = validation.validate_urls(
-                urls, timeout=settings.get("validate_timeout", 5),
+                targets, timeout=settings.get("validate_timeout", 5),
                 threads=settings.get("threads", 10),
                 delay=settings.get("delay", 0.0),
                 user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
@@ -1187,7 +1249,31 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
                 calibrate=calibrate,
             )
     sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
-    return {"urls": urls, "results": results, "sites": sites}
+    scope_info = {
+        "apexes": sorted(scope_apexes),
+        "enforce": scope_enforce,
+        "cibles": len(in_scope) if scope_enforce else len(urls),
+        "hors": (len(urls) - len(in_scope)) if scope_enforce else 0,
+    }
+
+    # --- Inventaire + corrélation (provenance) -------------------------------
+    inventaire = provenance.summarize(urls, results, pmap)
+    clusters = []
+    if settings.get("correlate", True) and urls:
+        if progress:
+            progress("correlate", len(urls))
+        clusters = provenance.correlate(
+            provenance.hosts_from_urls(urls),
+            registrable=_registrable,
+            resolve=settings.get("correlate_dns", True),
+            cert_links=cert_links,
+            use_asn=settings.get("correlate_asn", True),
+        )
+    return {
+        "urls": urls, "results": results, "sites": sites,
+        "provenance": pmap, "inventaire": inventaire, "clusters": clusters,
+        "scope": scope_info,
+    }
 
 
 def _settings_from_args(args) -> Dict[str, Any]:

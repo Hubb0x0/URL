@@ -1,10 +1,13 @@
 """
-ranking.py - Score d'exposition par site (probabilité de fuite SMTP/clés).
+ranking.py - Score « secrets & fichiers exposés » par site.
 
 À partir des résultats de validation (quelles URL répondent), on note chaque
-domaine selon les chemins « indicateurs » qui sont VIVANTS. Un `.env` ou un
-`.git` exposé pèse lourd ; un simple `/admin` quasi rien. On trie les domaines
-par score décroissant pour attaquer les plus prometteurs d'abord (puis clearkey).
+domaine selon les chemins « indicateurs » qui sont VIVANTS : fichiers de secrets
+(.env, clés), dépôts de code exposés (.git/.svn), dumps et sauvegardes, logs,
+configs, artefacts CI/conteneurs, endpoints de monitoring, etc. Un `.env` ou un
+`.git` exposé pèse lourd ; un simple `/admin` quasi rien. Le score (plafonné à
+100) mesure donc des EXPOSITIONS CONSTATÉES, pas une simple probabilité : 0 =
+rien détecté. On trie par score décroissant pour traiter le plus grave d'abord.
 
 Le scoring exige --validate (il faut savoir ce qui répond réellement).
 """
@@ -46,6 +49,96 @@ INDICATORS = [
     ("/secrets", 25, "secrets"),
     ("/.gitlab-ci", 15, ".gitlab-ci"),
     ("/server-status", 15, "server-status"),
+    # --- VCS & gestionnaires de version ---
+    ("/.git/head", 40, ".git/HEAD"),
+    ("/.svn/", 35, "dépôt .svn exposé"),
+    ("/.svn/entries", 40, ".svn/entries"),
+    ("/.hg/", 35, "dépôt Mercurial"),
+    ("/.bzr/", 30, "dépôt Bazaar"),
+    # --- Secrets / clés / identifiants ---
+    ("/.env.dev", 35, ".env.dev"),
+    ("/.env.development", 35, ".env.development"),
+    ("/.env.staging", 35, ".env.staging"),
+    ("/.env.backup", 40, ".env.backup"),
+    ("/id_rsa", 45, "clé privée id_rsa"),
+    ("/id_dsa", 45, "clé privée id_dsa"),
+    ("/.pem", 35, "clé/certificat .pem"),
+    ("/.ppk", 30, "clé PuTTY .ppk"),
+    ("/.htpasswd", 35, ".htpasswd"),
+    ("/.netrc", 35, ".netrc"),
+    ("/.pgpass", 35, ".pgpass"),
+    ("/.boto", 25, "creds .boto"),
+    ("/.dockercfg", 35, ".dockercfg"),
+    ("/.docker/config.json", 35, "docker config.json"),
+    ("/credentials.json", 30, "credentials.json"),
+    ("/service-account", 35, "clé service-account"),
+    ("/.aws/config", 25, "config AWS"),
+    ("/.ssh/id_rsa", 45, "clé SSH privée"),
+    ("/.ssh/known_hosts", 20, "known_hosts"),
+    # --- Config serveur / app ---
+    ("/web.config", 25, "web.config"),
+    ("/.htaccess", 20, ".htaccess"),
+    ("/.user.ini", 20, ".user.ini"),
+    ("/appsettings.json", 25, "appsettings.json"),
+    ("/local.settings.json", 30, "Azure local.settings"),
+    ("/config.yml", 20, "config.yml"),
+    ("/config.yaml", 20, "config.yaml"),
+    ("/secrets.yml", 35, "secrets.yml"),
+    ("/secrets.yaml", 35, "secrets.yaml"),
+    ("/parameters.yml", 25, "parameters.yml"),
+    ("/database.yml", 30, "database.yml"),
+    ("/.env.save", 40, ".env.save"),
+    # --- Logs & traces ---
+    ("/laravel.log", 25, "laravel.log"),
+    ("/storage/logs", 25, "logs Laravel"),
+    ("/error_log", 20, "error_log"),
+    ("/error.log", 20, "error.log"),
+    ("/access.log", 20, "access.log"),
+    ("/debug.log", 20, "debug.log"),
+    ("/.bash_history", 30, ".bash_history"),
+    ("/npm-debug.log", 15, "npm-debug.log"),
+    # --- Dumps & sauvegardes ---
+    ("/backup.zip", 30, "backup.zip"),
+    ("/backup.tar", 30, "backup.tar"),
+    ("/backup.tar.gz", 30, "backup.tar.gz"),
+    ("/db.sql", 30, "db.sql"),
+    ("/database.sql", 30, "database.sql"),
+    ("/dump.rdb", 30, "dump Redis"),
+    (".old", 12, "fichier .old"),
+    (".swp", 12, "swap Vim .swp"),
+    (".orig", 12, "fichier .orig"),
+    # --- CI / conteneurs / IaC ---
+    ("/dockerfile", 15, "Dockerfile"),
+    ("/.dockerignore", 10, ".dockerignore"),
+    ("/docker-compose.yml", 25, "docker-compose.yml"),
+    ("/docker-compose.override", 25, "compose override"),
+    ("/.travis.yml", 12, ".travis.yml"),
+    ("/.circleci", 12, "CircleCI"),
+    ("/.github/workflows", 12, "GitHub Actions"),
+    ("/jenkinsfile", 15, "Jenkinsfile"),
+    ("/ansible.cfg", 20, "ansible.cfg"),
+    ("/.vault-token", 40, "jeton Vault"),
+    # --- Dépendances / lockfiles ---
+    ("/composer.json", 12, "composer.json"),
+    ("/composer.lock", 12, "composer.lock"),
+    ("/package-lock.json", 10, "package-lock.json"),
+    ("/yarn.lock", 10, "yarn.lock"),
+    ("/gemfile.lock", 10, "Gemfile.lock"),
+    ("/requirements.txt", 10, "requirements.txt"),
+    # --- API / introspection / monitoring ---
+    ("/swagger.json", 15, "swagger.json"),
+    ("/openapi.json", 15, "openapi.json"),
+    ("/api-docs", 12, "api-docs"),
+    ("/metrics", 15, "endpoint /metrics"),
+    ("/actuator/health", 12, "actuator/health"),
+    ("/actuator/heapdump", 40, "actuator/heapdump"),
+    ("/.well-known/security.txt", 5, "security.txt"),
+    # --- IDE / éditeurs ---
+    ("/.vscode/", 15, "dossier .vscode"),
+    ("/.idea/", 15, "dossier .idea"),
+    ("/.ds_store", 12, ".DS_Store"),
+    ("/thumbs.db", 8, "Thumbs.db"),
+    ("/phpunit.xml", 15, "phpunit.xml"),
 ]
 
 

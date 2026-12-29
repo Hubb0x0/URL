@@ -4,7 +4,7 @@ webapp.py - Interface web locale pour le générateur d'URL.
 Lancement :  python generate_urls.py --serve
 Ouvre une page : on choisit les seeds (URL / Tranco) et les sources (katana,
 archives, découverte, wordlist…), on lance, et on obtient deux tableaux —
-« Sites par probabilité d'exposition » et la liste d'URL — avec exports.
+« Sites — secrets & fichiers exposés » et la liste d'URL — avec exports.
 
 Le scan tourne en tâche de fond ; la page sonde l'avancement.
 """
@@ -14,9 +14,11 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Dict, Any
+from urllib.parse import urlparse
 
 import generate_urls
 import validation
+import provenance
 
 try:
     from flask import Flask, request, jsonify, Response
@@ -59,12 +61,15 @@ def _log_error(context: str, exc: BaseException) -> str:
         return ""
 
 
-def _save_run(rows: list, sites: list) -> str:
+def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict = None,
+              scope: dict = None) -> str:
     """Écrit chaque scan sur le disque (results/scan-<horodatage>/) : plus besoin
     d'exporter à la main. Renvoie le dossier créé. Ne lève jamais."""
     import csv as _csv
     import json as _json
     from datetime import datetime as _dt
+    clusters = clusters or []
+    inventaire = inventaire or {}
     try:
         stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
         d = Path("results") / f"scan-{stamp}"
@@ -73,22 +78,87 @@ def _save_run(rows: list, sites: list) -> str:
             "\n".join(r["url"] for r in rows) + ("\n" if rows else ""), encoding="utf-8")
         with (d / "urls.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
-            w.writerow(["url", "statut", "vivant", "criticite", "url_finale"])
+            # Colonnes provenance ajoutées : etat (exhaustivité), provenance
+            # (fiabilité de la source), sources, premiere_vue (date d'archive).
+            w.writerow(["url", "statut", "vivant", "criticite", "url_finale",
+                        "etat", "provenance", "fiabilite", "premiere_vue",
+                        "derniere_vue", "perimetre", "sources"])
             for r in rows:
                 w.writerow([r["url"], r.get("status", ""), r.get("valid", ""),
-                            r.get("criticality", ""), r.get("final_url", "")])
+                            r.get("criticality", ""), r.get("final_url", ""),
+                            r.get("state", ""), r.get("provenance", ""),
+                            r.get("reliability", ""), r.get("first_seen", "") or "",
+                            r.get("last_seen", "") or "", r.get("scope", ""),
+                            "; ".join(r.get("sources", []) or [])])
         with (d / "sites.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
             w.writerow(["domaine", "score", "vivants", "total", "indices"])
             for s in sites:
                 w.writerow([s.get("domain", ""), s.get("score", ""), s.get("live", ""),
                             s.get("total", ""), "; ".join(s.get("hits", []) or [])])
+        # Corrélation : un fichier dédié, lisible d'un coup d'œil.
+        with (d / "correlation.csv").open("w", newline="", encoding="utf-8") as f:
+            w = _csv.writer(f)
+            w.writerow(["lien", "preuve", "domaines", "nb_hotes", "asn", "ips"])
+            for c in clusters:
+                w.writerow([c.get("lien", ""), c.get("preuve", ""),
+                            "; ".join(c.get("domaines", []) or []), c.get("nb_hotes", ""),
+                            c.get("asn", ""), "; ".join(c.get("ips", []) or [])])
         (d / "scan.json").write_text(_json.dumps(
             {"genere_le": stamp, "nb_urls": len(rows), "nb_sites": len(sites),
+             "inventaire": inventaire, "clusters": clusters, "scope": scope or {},
              "urls": rows, "sites": sites}, ensure_ascii=False, indent=2), encoding="utf-8")
         return str(d)
     except Exception:
         return ""
+
+
+def _snapshot_diff(current_dir: str, rows: list) -> dict:
+    """Compare ce scan au PRÉCÉDENT (snapshot) : ce qui est apparu / a disparu.
+
+    Passif : lit le scan.json le plus récent antérieur à celui-ci (les dossiers
+    results/scan-<horodatage>/ se trient chronologiquement par leur nom). Renvoie
+    les URL et domaines (apex) nouveaux / disparus, et les changements d'état
+    (ex. connu -> accessible). Ne lève jamais. {} au premier run."""
+    import json as _json
+    try:
+        cur = Path(current_dir)
+        root, base = cur.parent, cur.name
+        prevs = sorted(p for p in root.glob("scan-*") if p.is_dir() and p.name < base)
+        if not prevs:
+            return {}
+        prev = prevs[-1]
+        data = _json.loads((prev / "scan.json").read_text(encoding="utf-8"))
+        prev_rows = data.get("urls") or []
+    except Exception:
+        return {}
+
+    def _apex(u):
+        return generate_urls._registrable(urlparse(u).netloc)
+
+    cur_urls = {r["url"] for r in rows}
+    prev_urls = {r.get("url") for r in prev_rows if r.get("url")}
+    cur_state = {r["url"]: r.get("state") for r in rows}
+    prev_state = {r.get("url"): r.get("state") for r in prev_rows}
+    cur_apex = {a for u in cur_urls if (a := _apex(u))}
+    prev_apex = {a for u in prev_urls if (a := _apex(u))}
+    url_new = sorted(cur_urls - prev_urls)
+    url_gone = sorted(prev_urls - cur_urls)
+    dom_new = sorted(cur_apex - prev_apex)
+    dom_gone = sorted(prev_apex - cur_apex)
+    etat = [{"url": u, "avant": prev_state.get(u), "apres": cur_state.get(u)}
+            for u in (cur_urls & prev_urls) if cur_state.get(u) != prev_state.get(u)]
+    cap = 500
+    return {
+        "base": prev.name,
+        "url_nouveau": len(url_new), "url_disparu": len(url_gone),
+        "nb_domaines_nouveaux": len(dom_new), "nb_domaines_disparus": len(dom_gone),
+        "domaines_nouveaux": dom_new[:cap], "domaines_disparus": dom_gone[:cap],
+        "echantillon_url_nouvelles": url_new[:cap],
+        "echantillon_url_disparues": url_gone[:cap],
+        "nb_etat_change": len(etat),
+        "etat_change": sorted(etat, key=lambda x: x["url"])[:cap],
+    }
 
 
 def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
@@ -98,21 +168,49 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
             _JOBS[job_id]["count"] = count
     try:
         out = generate_urls.run_pipeline(settings, progress=progress)
+        pmap = out.get("provenance") or {}
+        scope = out.get("scope") or {}
+        scope_apexes = set(scope.get("apexes") or [])
+        enforce = bool(scope.get("enforce"))
         rows = []
         for u in out["urls"]:
             r = (out["results"] or {}).get(u, {})
+            meta = provenance.enrich(u, pmap, r)
+            in_scope = (not enforce) or (
+                generate_urls._registrable(urlparse(u).netloc) in scope_apexes)
             rows.append({
                 "url": u,
                 "criticality": generate_urls.calculate_criticality(u),
                 "status": r.get("status_code") or r.get("status") or "",
                 "valid": r.get("valid", None),
                 "final_url": r.get("final_url") if r.get("redirected") else "",
+                "state": meta["state"],
+                "provenance": meta["provenance"],
+                "sources": meta["sources"],
+                "first_seen": meta["first_seen"],
+                "last_seen": meta["last_seen"],
+                "reliability": meta["reliability"],
+                # Périmètre : "in" = cible autorisée (sondée) ; "out" = tiers
+                # découvert, listé passivement mais JAMAIS sondé activement.
+                "scope": "in" if in_scope else "out",
             })
-        saved = _save_run(rows, out["sites"])
+        clusters = out.get("clusters") or []
+        inventaire = out.get("inventaire") or {}
+        saved = _save_run(rows, out["sites"], clusters, inventaire, scope)
+        # Diff de snapshots : évolution vs le scan précédent (passif).
+        evolution = _snapshot_diff(saved, rows) if saved else {}
+        if saved and evolution:
+            try:
+                import json as _json
+                (Path(saved) / "diff.json").write_text(
+                    _json.dumps(evolution, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         with _LOCK:
             _JOBS[job_id].update(
                 done=True, rows=rows, sites=out["sites"], total=len(rows),
-                saved_dir=saved
+                clusters=clusters, inventaire=inventaire, scope=scope,
+                evolution=evolution, saved_dir=saved
             )
     except Exception as e:  # ne jamais laisser le job pendre
         logp = _log_error("scan générateur", e)
@@ -166,6 +264,14 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "async_mode": bool(data.get("async_mode")),
         "async_concurrency": int(data.get("async_concurrency") or 100),
         "rank": True,
+        # Corrélation (regroupement par organisation). La résolution DNS reste
+        # passive ; décochable via les options avancées.
+        "correlate": bool(data.get("correlate", True)),
+        "correlate_dns": bool(data.get("correlate_dns", True)),
+        "correlate_asn": bool(data.get("correlate_asn", True)),
+        # Périmètre : la validation ACTIVE reste cadrée sur les cibles déclarées
+        # (seeds + listes). `scope_extra` ajoute des apex explicitement autorisés.
+        "scope_extra": [s.strip() for s in (data.get("scope_extra") or "").splitlines() if s.strip()],
     }
 
 
@@ -345,6 +451,14 @@ input.filter{max-width:240px;margin-bottom:8px}
     </div>
     <label class="chk"><input type="checkbox" id="async_mode" checked> validation rapide (async) — ~10× plus vite sur gros volumes</label>
     <p class="hint">concurrence async <input type="number" id="async_concurrency" value="100" style="width:70px;display:inline"></p>
+
+    <h2>Inventaire &amp; corrélation</h2>
+    <label class="chk"><input type="checkbox" id="correlate" checked> regrouper les domaines par organisation (certificat + apex + hébergement)</label>
+    <label class="chk"><input type="checkbox" id="correlate_dns" checked> résolution DNS passive (lie les domaines d'une même IP)</label>
+    <label class="chk"><input type="checkbox" id="correlate_asn" checked> ASN (réseau d'hébergement, via whois Team Cymru)</label>
+    <h2>Périmètre autorisé</h2>
+    <p class="hint">La validation <b>active</b> (requêtes HTTP) ne vise que tes cibles déclarées (seeds + listes). Les hôtes tiers trouvés par la découverte sont inventoriés passivement (listés, corrélés, datés) mais <b>jamais sondés</b>. Ajoute ici d'autres apex que tu es autorisé à tester (un par ligne).</p>
+    <textarea id="scope_extra" rows="2" placeholder="exemple-autorise.com&#10;autre-domaine-autorise.net"></textarea>
     </details>
 
     <button id="go" onclick="launch()">Lancer</button>
@@ -354,31 +468,50 @@ input.filter{max-width:240px;margin-bottom:8px}
     <div class="status" id="status">Prêt. Choisissez des seeds et des sources, puis « Lancer ».</div>
     <div class="cards" id="cards" style="display:none">
       <div class="card"><div class="n" id="c-total">0</div><div class="l">URL</div></div>
-      <div class="card"><div class="n" id="c-live">0</div><div class="l">vivantes</div></div>
+      <div class="card"><div class="n" id="c-live" style="color:var(--ok)">0</div><div class="l">🟢 accessibles</div></div>
+      <div class="card"><div class="n" id="c-known" style="color:var(--warn)">0</div><div class="l">🟡 connues / historiques</div></div>
+      <div class="card"><div class="n" id="c-dead" style="color:var(--muted)">0</div><div class="l">🔴 devinées</div></div>
       <div class="card"><div class="n" id="c-sites">0</div><div class="l">sites classés</div></div>
     </div>
 
     <div id="sitesBox" style="display:none">
-      <div class="sec"><h3>Sites par probabilité d'exposition</h3>
+      <div class="sec"><h3>Sites — secrets &amp; fichiers exposés</h3>
         <div class="exp"><a onclick="dl('sites','csv')">CSV</a></div></div>
       <table id="sitesTbl"><thead><tr>
         <th onclick="sortT('sites',1)">Score</th><th onclick="sortT('sites',0)">Domaine</th>
         <th>Live</th><th>Indices</th></tr></thead><tbody></tbody></table>
     </div>
 
+    <div id="corrBox" style="display:none">
+      <div class="sec"><h3>Corrélation — organisations probables</h3>
+        <div class="exp"><a onclick="dl('corr','csv')">CSV</a></div></div>
+      <p class="hint" style="margin-bottom:8px">Domaines regroupés par certificat partagé, apex, hébergement (IP) et réseau (ASN). Un lien « certificat » ou « ASN » rapproche des domaines d'apparence différente.</p>
+      <table id="corrTbl"><thead><tr>
+        <th>Lien</th><th>Preuve</th><th>Domaines</th><th>ASN</th><th>Hôtes</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div id="diffBox" style="display:none">
+      <div class="sec"><h3>Évolution depuis le dernier scan</h3>
+        <div class="exp"><a onclick="dl('diff','json')">JSON</a></div></div>
+      <p class="hint" id="diffSummary" style="margin-bottom:8px"></p>
+      <div id="diffDetail"></div>
+    </div>
+
     <div id="urlsBox" style="display:none">
-      <div class="sec"><h3>URL générées</h3>
+      <div class="sec"><h3>Inventaire des URL</h3>
         <div class="exp"><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
         <a onclick="dl('urls','json')">JSON</a></div></div>
       <input class="filter" type="text" id="flt" placeholder="filtrer…" oninput="renderUrls()">
       <table id="urlsTbl"><thead><tr>
-        <th onclick="sortT('urls',0)">URL</th><th onclick="sortT('urls',1)">Statut</th>
-        <th onclick="sortT('urls',2)">Criticité</th></tr></thead><tbody></tbody></table>
+        <th onclick="sortT('urls',0)">URL</th><th onclick="sortT('urls',1)">État</th>
+        <th onclick="sortT('urls',2)">Provenance</th><th onclick="sortT('urls',3)">1ʳᵉ vue</th>
+        <th onclick="sortT('urls',4)">Statut</th>
+        <th onclick="sortT('urls',5)">Criticité</th></tr></thead><tbody></tbody></table>
     </div>
   </div>
 </div>
 <script>
-let DATA={rows:[],sites:[]}, urlSort={c:2,d:-1}, siteSort={c:1,d:-1};
+let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{}}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){
@@ -396,7 +529,7 @@ async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
-    'depth','validate','threads','timeout','async_mode','async_concurrency'];
+    'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
   setStatus('Lancement…');
@@ -410,27 +543,77 @@ const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignor�
   discover:'robots/sitemap…',extract_js:'extraction JS…',crawl:'crawl en cours…',
   discover_done:'découverte',common_crawl:'Common Crawl…',wayback:'Wayback…',
   crtsh:'crt.sh… (peut être long)',archives:'archives',
-  generated:'génération',validating:'validation en cours'};
+  generated:'génération',validating:'validation en cours',correlate:'corrélation…'};
 async function poll(id){
   let r=await fetch('/status/'+id);let j=await r.json();
   if(j.error){setStatus('⚠ '+j.error+(j.log?('  •  détails : '+j.log):''));document.getElementById('go').disabled=false;return;}
   if(!j.done){setStatus('… '+(STAGE[j.stage]||j.stage)+(j.count?' ('+j.count+')':''));
     setTimeout(()=>poll(id),500);return;}
   document.getElementById('go').disabled=false;
-  DATA.rows=j.rows||[];DATA.sites=j.sites||[];
-  const live=DATA.rows.filter(x=>x.valid).length;
-  setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' vivantes.'
+  DATA.rows=j.rows||[];DATA.sites=j.sites||[];DATA.clusters=j.clusters||[];DATA.inventaire=j.inventaire||{};
+  DATA.scope=j.scope||{};
+  const et=(DATA.inventaire.etats)||{};
+  const live=(et.live!=null)?et.live:DATA.rows.filter(x=>x.state==='live').length;
+  const known=(et.known!=null)?et.known:DATA.rows.filter(x=>x.state==='known').length;
+  const dead=(et.dead!=null)?et.dead:DATA.rows.filter(x=>x.state==='dead').length;
+  const hors=DATA.scope.enforce?(DATA.scope.hors||0):0;
+  setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' accessibles, '+known+' connues/historiques.'
+    +(DATA.scope.enforce?('  •  validation active : '+(DATA.scope.cibles||0)+' cibles autorisées, '+hors+' tiers listés (non sondés)'):'')
     +(j.saved_dir?('  •  enregistré dans '+j.saved_dir):''));
   document.getElementById('cards').style.display='flex';
   document.getElementById('c-total').textContent=DATA.rows.length;
   document.getElementById('c-live').textContent=live;
+  document.getElementById('c-known').textContent=known;
+  document.getElementById('c-dead').textContent=dead;
   document.getElementById('c-sites').textContent=DATA.sites.length;
-  renderSites();renderUrls();
+  DATA.evolution=j.evolution||{};
+  renderSites();renderCorr();renderDiff();renderUrls();
 }
 function badgeStatus(x){
   if(x.valid)return '<span class="badge b-ok">'+(x.status||'live')+'</span>';
   if(x.status)return '<span class="badge b-bad">'+x.status+'</span>';
   return '';
+}
+const STATE={live:['🟢','accessible'],known:['🟡','connu'],dead:['🔴','deviné']};
+const PROV={observed:'observation',public:'source publique',archive:'archive',guessed:'deviné'};
+function badgeState(x){const k=STATE[x.state]||['•',x.state||''];
+  const oos=(x.scope==='out')?' <span class="hint" title="hôte tiers découvert : listé passivement, non sondé">· hors périmètre</span>':'';
+  return '<span title="'+k[1]+'">'+k[0]+' '+k[1]+'</span>'+oos;}
+function badgeProv(x){return '<span class="badge b-score">'+(PROV[x.provenance]||x.provenance||'')+'</span>';}
+function fmtSeen(s){if(!s)return '';s=String(s);return s.length>=8?(s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6,8)):s;}
+function renderCorr(){
+  if(!DATA.clusters.length){document.getElementById('corrBox').style.display='none';return;}
+  document.getElementById('corrBox').style.display='block';
+  const LIEN={cert:'📜 certificat',ip:'🔗 IP',asn:'🌐 ASN',apex:'🏷 apex'};
+  let h=DATA.clusters.map(c=>{
+    const lien=LIEN[c.lien]||c.lien;
+    const doms=esc((c.domaines||[]).join(', '));
+    const sub=(c.domaines&&c.domaines.length===1&&c.sous_domaines&&c.sous_domaines.length>1)
+      ?('<div class="hint">'+esc(c.sous_domaines.join(', '))+'</div>'):'';
+    const ips=(c.ips&&c.ips.length)?(' title="'+esc(c.ips.join(', '))+'"'):'';
+    return '<tr><td>'+lien+'</td><td class="u">'+esc(c.preuve||'')+'</td><td class="u"'+ips+'>'+doms+sub+
+      '</td><td class="hint">'+esc(c.asn||'')+'</td><td>'+(c.nb_hotes||0)+'</td></tr>';}).join('');
+  document.querySelector('#corrTbl tbody').innerHTML=h;
+}
+function renderDiff(){
+  const e=DATA.evolution||{};
+  const box=document.getElementById('diffBox');
+  if(!e.base){box.style.display='none';return;}
+  box.style.display='block';
+  document.getElementById('diffSummary').innerHTML=
+    'vs <b>'+esc(e.base)+'</b> — '
+    +'<span style="color:var(--ok)">+'+(e.url_nouveau||0)+' URL</span>, '
+    +'<span style="color:var(--bad)">−'+(e.url_disparu||0)+' URL</span> · '
+    +'<span style="color:var(--ok)">+'+(e.nb_domaines_nouveaux||0)+' domaines</span>, '
+    +'<span style="color:var(--bad)">−'+(e.nb_domaines_disparus||0)+' domaines</span> · '
+    +(e.nb_etat_change||0)+' changements d\'état';
+  const lst=(titre,arr,color)=>(arr&&arr.length)
+    ?('<div style="margin-top:6px"><b style="color:'+color+'">'+titre+'</b> <span class="hint">'+esc(arr.join(', '))+'</span></div>'):'';
+  const chg=(e.etat_change||[]).map(c=>esc(c.url)+' ('+esc(c.avant||'?')+'→'+esc(c.apres||'?')+')');
+  document.getElementById('diffDetail').innerHTML=
+    lst('Nouveaux domaines',e.domaines_nouveaux,'var(--ok)')
+    +lst('Domaines disparus',e.domaines_disparus,'var(--bad)')
+    +lst('Changements d\'état',chg,'var(--acc)');
 }
 function renderSites(){
   if(!DATA.sites.length)return;
@@ -445,9 +628,12 @@ function renderUrls(){
   document.getElementById('urlsBox').style.display='block';
   let f=(document.getElementById('flt').value||'').toLowerCase();
   let rows=DATA.rows.filter(x=>!f||x.url.toLowerCase().includes(f));
-  rows.sort((a,b)=>cmp(a,b,urlSort,['url','status','criticality']));
-  let h=rows.map(x=>'<tr><td class="u">'+esc(x.url)+'</td><td>'+badgeStatus(x)+
-    '</td><td>'+x.criticality+'</td></tr>').join('');
+  rows.sort((a,b)=>cmp(a,b,urlSort,['url','state','provenance','first_seen','status','criticality']));
+  let h=rows.map(x=>{
+    const seenTip=(x.first_seen||x.last_seen)?(' title="première vue : '+fmtSeen(x.first_seen)+' · dernière vue : '+fmtSeen(x.last_seen)+'"'):'';
+    return '<tr><td class="u">'+esc(x.url)+'</td><td>'+badgeState(x)+'</td><td>'+badgeProv(x)+
+    '</td><td'+seenTip+'>'+fmtSeen(x.first_seen)+'</td><td>'+badgeStatus(x)+
+    '</td><td>'+x.criticality+'</td></tr>';}).join('');
   document.querySelector('#urlsTbl tbody').innerHTML=h;
 }
 function cmp(a,b,st,keys){const k=keys[st.c];let va=a[k],vb=b[k];
@@ -461,11 +647,15 @@ function dl(which,fmt){
   if(which==='sites'){name='sites.csv';
     txt='domain,score,live,total,hits\n'+DATA.sites.map(x=>
       [x.domain,x.score,x.live,x.total,'"'+(x.hits||[]).join('; ')+'"'].join(',')).join('\n');}
+  else if(which==='corr'){name='correlation.csv';
+    txt='lien,preuve,domaines,nb_hotes,asn,ips\n'+DATA.clusters.map(c=>
+      [c.lien,c.preuve,'"'+(c.domaines||[]).join('; ')+'"',c.nb_hotes,'"'+(c.asn||'')+'"','"'+(c.ips||[]).join('; ')+'"'].join(',')).join('\n');}
+  else if(which==='diff'){name='diff.json';txt=JSON.stringify(DATA.evolution||{},null,2);}
   else{
     if(fmt==='txt'){name='urls.txt';txt=DATA.rows.map(x=>x.url).join('\n');}
     else if(fmt==='json'){name='urls.json';txt=JSON.stringify(DATA.rows,null,2);}
-    else{name='urls.csv';txt='url,status,criticality,valid\n'+DATA.rows.map(x=>
-      [x.url,x.status,x.criticality,x.valid].join(',')).join('\n');}
+    else{name='urls.csv';txt='url,etat,provenance,fiabilite,premiere_vue,derniere_vue,sources,status,criticality,valid\n'+DATA.rows.map(x=>
+      [x.url,x.state,x.provenance,x.reliability,(x.first_seen||''),(x.last_seen||''),'"'+(x.sources||[]).join('; ')+'"',x.status,x.criticality,x.valid].join(',')).join('\n');}
   }
   let b=new Blob([txt],{type:'text/plain'});let a=document.createElement('a');
   a.href=URL.createObjectURL(b);a.download=name;a.click();

@@ -23,6 +23,7 @@ import katana
 import ranking
 import sources
 import provenance
+import clearkey_feed
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -1249,6 +1250,21 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
                 calibrate=calibrate,
             )
     sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
+
+    # --- Flux clearkey : liste réduite, diverse, « risque d'abord » -----------
+    # Construit sur les cibles AUTORISÉES (clearkey sonde activement), donc cadré
+    # sur le périmètre comme la validation. 100 % passif ici (tri de chaînes).
+    feed_src = sorted(in_scope) if scope_enforce else list(urls)
+    feed_info = clearkey_feed.build_feed(
+        feed_src,
+        reps_per_template=settings.get("feed_reps_per_template",
+                                       clearkey_feed.DEFAULT_REPS_PER_TEMPLATE),
+        misc_per_host=settings.get("feed_misc_per_host",
+                                   clearkey_feed.DEFAULT_MISC_PER_HOST),
+        host_cap=settings.get("feed_host_cap", clearkey_feed.DEFAULT_HOST_CAP),
+        keep_assets=settings.get("feed_keep_assets", clearkey_feed.DEFAULT_KEEP_ASSETS),
+    )
+
     scope_info = {
         "apexes": sorted(scope_apexes),
         "enforce": scope_enforce,
@@ -1273,6 +1289,7 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
         "urls": urls, "results": results, "sites": sites,
         "provenance": pmap, "inventaire": inventaire, "clusters": clusters,
         "scope": scope_info,
+        "feed": feed_info["feed"], "feed_stats": feed_info["stats"],
     }
 
 

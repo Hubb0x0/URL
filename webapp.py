@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import generate_urls
 import validation
 import provenance
+import clearkey_feed
 
 # Modules de veille importés ICI (thread principal, au démarrage) et non dans
 # le thread du job : un premier import depuis un thread enfant interbloque le
@@ -75,7 +76,7 @@ def _log_error(context: str, exc: BaseException) -> str:
 
 
 def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict = None,
-              scope: dict = None) -> str:
+              scope: dict = None, feed: list = None) -> str:
     """Écrit chaque scan sur le disque (results/scan-<horodatage>/) : plus besoin
     d'exporter à la main. Renvoie le dossier créé. Ne lève jamais : un échec
     d'écriture ne doit pas faire perdre le résultat déjà en mémoire."""
@@ -90,6 +91,10 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
         d.mkdir(parents=True, exist_ok=True)
         (d / "urls.txt").write_text(
             "\n".join(r["url"] for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+        # Flux clearkey : liste réduite/diverse/« risque d'abord » à sonder.
+        if feed:
+            (d / "clearkey-feed.txt").write_text(
+                "\n".join(feed) + "\n", encoding="utf-8")
         with (d / "urls.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
             # Colonnes provenance ajoutées : etat (exhaustivité), provenance
@@ -212,7 +217,9 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
             })
         clusters = out.get("clusters") or []
         inventaire = out.get("inventaire") or {}
-        saved = _save_run(rows, out["sites"], clusters, inventaire, scope)
+        feed = out.get("feed") or []
+        feed_stats = out.get("feed_stats") or {}
+        saved = _save_run(rows, out["sites"], clusters, inventaire, scope, feed)
         # Diff de snapshots : évolution vs le scan précédent (passif).
         evolution = _snapshot_diff(saved, rows) if saved else {}
         if saved and evolution:
@@ -226,7 +233,8 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
             _JOBS[job_id].update(
                 done=True, rows=rows, sites=out["sites"], total=len(rows),
                 clusters=clusters, inventaire=inventaire, scope=scope,
-                evolution=evolution, saved_dir=saved
+                evolution=evolution, saved_dir=saved,
+                feed=feed, feed_stats=feed_stats
             )
     except Exception as e:  # ne jamais laisser le job pendre
         logp = _log_error("scan générateur", e)
@@ -342,6 +350,14 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         # Périmètre : la validation ACTIVE reste cadrée sur les cibles déclarées
         # (seeds + listes). `scope_extra` ajoute des apex explicitement autorisés.
         "scope_extra": [s.strip() for s in (data.get("scope_extra") or "").splitlines() if s.strip()],
+        # Flux clearkey : budgets de sélection (diversité > volume). Vides -> défauts.
+        "feed_reps_per_template": int(data.get("feed_reps_per_template")
+                                      or clearkey_feed.DEFAULT_REPS_PER_TEMPLATE),
+        "feed_misc_per_host": int(data.get("feed_misc_per_host")
+                                  or clearkey_feed.DEFAULT_MISC_PER_HOST),
+        "feed_host_cap": int(data.get("feed_host_cap")
+                             or clearkey_feed.DEFAULT_HOST_CAP),
+        "feed_keep_assets": bool(data.get("feed_keep_assets")),
     }
 
 
@@ -554,6 +570,12 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <h2>Périmètre autorisé</h2>
     <p class="hint">La validation <b>active</b> (requêtes HTTP) ne vise que tes cibles déclarées (seeds + listes). Les hôtes tiers trouvés par la découverte sont inventoriés passivement (listés, corrélés, datés) mais <b>jamais sondés</b>. Ajoute ici d'autres apex que tu es autorisé à tester (un par ligne).</p>
     <textarea id="scope_extra" rows="2" placeholder="exemple-autorise.com&#10;autre-domaine-autorise.net"></textarea>
+    <h2>Flux clearkey</h2>
+    <p class="hint">Liste remise à clearkey : réduite, diverse, « risque d'abord » (un représentant par modèle d'URL, tous les endpoints sensibles, plus d'hôtes et moins de pages chacun). Champs vides = valeurs par défaut.</p>
+    <input id="feed_reps_per_template" type="number" min="1" placeholder="représentants par modèle d'URL (déf. 3)">
+    <input id="feed_misc_per_host" type="number" min="0" placeholder="pages « divers » par hôte (déf. 15)">
+    <input id="feed_host_cap" type="number" min="1" placeholder="plafond total par hôte (déf. 40)">
+    <label class="chk"><input type="checkbox" id="feed_keep_assets"> garder images/polices/css (sinon jetés ; .js et .map toujours gardés)</label>
     </details>
 
     <button id="go" onclick="launch()">Lancer</button>
@@ -567,6 +589,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
       <div class="card"><div class="n" id="c-known" style="color:var(--warn)">0</div><div class="l">🟡 connues / historiques</div></div>
       <div class="card"><div class="n" id="c-dead" style="color:var(--muted)">0</div><div class="l">🔴 devinées</div></div>
       <div class="card"><div class="n" id="c-sites">0</div><div class="l">sites classés</div></div>
+      <div class="card"><div class="n" id="c-feed" style="color:var(--acc)">0</div><div class="l">flux clearkey</div></div>
     </div>
 
     <div id="sitesBox" style="display:none">
@@ -590,6 +613,12 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
         <div class="exp"><a onclick="dl('diff','json')">JSON</a></div></div>
       <p class="hint" id="diffSummary" style="margin-bottom:8px"></p>
       <div id="diffDetail"></div>
+    </div>
+
+    <div id="feedBox" style="display:none">
+      <div class="sec"><h3>Flux clearkey — à sonder (risque d'abord)</h3>
+        <div class="exp"><a onclick="dl('feed','txt')">TXT</a></div></div>
+      <p class="hint" id="feedSummary" style="margin-bottom:8px"></p>
     </div>
 
     <div id="urlsBox" style="display:none">
@@ -632,7 +661,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
   </div>
 </div>
 <script>
-let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{}}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
+let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{},feed:[],feed_stats:{}}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){
@@ -699,7 +728,8 @@ async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
-    'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra'];
+    'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra',
+    'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
   setStatus('Lancement…');
@@ -721,7 +751,7 @@ async function poll(id){
     setTimeout(()=>poll(id),500);return;}
   document.getElementById('go').disabled=false;
   DATA.rows=j.rows||[];DATA.sites=j.sites||[];DATA.clusters=j.clusters||[];DATA.inventaire=j.inventaire||{};
-  DATA.scope=j.scope||{};
+  DATA.scope=j.scope||{};DATA.feed=j.feed||[];DATA.feed_stats=j.feed_stats||{};
   const et=(DATA.inventaire.etats)||{};
   const live=(et.live!=null)?et.live:DATA.rows.filter(x=>x.state==='live').length;
   const known=(et.known!=null)?et.known:DATA.rows.filter(x=>x.state==='known').length;
@@ -729,6 +759,7 @@ async function poll(id){
   const hors=DATA.scope.enforce?(DATA.scope.hors||0):0;
   setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' accessibles, '+known+' connues/historiques.'
     +(DATA.scope.enforce?('  •  validation active : '+(DATA.scope.cibles||0)+' cibles autorisées, '+hors+' tiers listés (non sondés)'):'')
+    +((DATA.feed&&DATA.feed.length)?('  •  flux clearkey : '+DATA.feed.length+' URL'):'')
     +(j.saved_dir?('  •  enregistré dans '+j.saved_dir):''));
   document.getElementById('cards').style.display='flex';
   document.getElementById('c-total').textContent=DATA.rows.length;
@@ -736,8 +767,9 @@ async function poll(id){
   document.getElementById('c-known').textContent=known;
   document.getElementById('c-dead').textContent=dead;
   document.getElementById('c-sites').textContent=DATA.sites.length;
+  document.getElementById('c-feed').textContent=(DATA.feed||[]).length;
   DATA.evolution=j.evolution||{};
-  renderSites();renderCorr();renderDiff();renderUrls();
+  renderSites();renderCorr();renderDiff();renderFeed();renderUrls();
 }
 function badgeStatus(x){
   if(x.valid)return '<span class="badge b-ok">'+(x.status||'live')+'</span>';
@@ -751,6 +783,15 @@ function badgeState(x){const k=STATE[x.state]||['•',x.state||''];
   return '<span title="'+k[1]+'">'+k[0]+' '+k[1]+'</span>'+oos;}
 function badgeProv(x){return '<span class="badge b-score">'+(PROV[x.provenance]||x.provenance||'')+'</span>';}
 function fmtSeen(s){if(!s)return '';s=String(s);return s.length>=8?(s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6,8)):s;}
+function renderFeed(){
+  const f=DATA.feed||[], s=DATA.feed_stats||{};
+  if(!f.length){document.getElementById('feedBox').style.display='none';return;}
+  document.getElementById('feedBox').style.display='block';
+  document.getElementById('feedSummary').innerHTML=
+    '<b>'+f.length+'</b> URL retenues pour clearkey sur '+(s.uniques||f.length)+' uniques — '
+    +(s.risque||0)+' endpoints à risque (en tête), '+(s.divers||0)+' pages diverses, '
+    +(s.hotes||0)+' hôtes. '+(s.collapses||0)+' pages de catalogue repliées par modèle.';
+}
 function renderCorr(){
   if(!DATA.clusters.length){document.getElementById('corrBox').style.display='none';return;}
   document.getElementById('corrBox').style.display='block';
@@ -821,6 +862,7 @@ function dl(which,fmt){
     txt='lien,preuve,domaines,nb_hotes,asn,ips\n'+DATA.clusters.map(c=>
       [c.lien,c.preuve,'"'+(c.domaines||[]).join('; ')+'"',c.nb_hotes,'"'+(c.asn||'')+'"','"'+(c.ips||[]).join('; ')+'"'].join(',')).join('\n');}
   else if(which==='diff'){name='diff.json';txt=JSON.stringify(DATA.evolution||{},null,2);}
+  else if(which==='feed'){name='clearkey-feed.txt';txt=(DATA.feed||[]).join('\n');}
   else{
     if(fmt==='txt'){name='urls.txt';txt=DATA.rows.map(x=>x.url).join('\n');}
     else if(fmt==='json'){name='urls.json';txt=JSON.stringify(DATA.rows,null,2);}

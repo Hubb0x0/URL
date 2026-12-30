@@ -182,6 +182,55 @@ def test_correlate_no_resolve_skips_dns(monkeypatch):
     assert isinstance(clusters, list)
 
 
+def test_build_url_list_parallel_discover_merges_all_seeds(monkeypatch):
+    # La découverte/crawl est parallélisée par seed : on vérifie que chaque seed
+    # est traité (appel unique), que TOUTES les URL découvertes sont fusionnées
+    # (rien perdu par la concurrence) et que les provenances sont correctes.
+    calls = {"robots": [], "js": [], "crawl": []}
+
+    def fake_robots(base, user_agent=None, **k):
+        calls["robots"].append(base)
+        host = base.rstrip("/")
+        return [host + "/secret-" + host[-5:]], []  # (chemins, sitemaps)
+
+    def fake_sitemap(url, user_agent=None, **k):
+        return []  # pas de sitemap ici
+
+    def fake_js(base, user_agent=None, **k):
+        calls["js"].append(base)
+        return [base.rstrip("/") + "/api/js-" + base[-5:]]
+
+    def fake_crawl(base, user_agent=None, **k):
+        calls["crawl"].append(base)
+        return [base.rstrip("/") + "/page-" + base[-5:]]
+
+    monkeypatch.setattr(discovery, "fetch_robots_paths", fake_robots)
+    monkeypatch.setattr(discovery, "fetch_sitemap_urls", fake_sitemap)
+    monkeypatch.setattr(discovery, "extract_js_endpoints", fake_js)
+    monkeypatch.setattr(discovery, "crawl", fake_crawl)
+
+    pmap = provenance.new_map()
+    settings = {
+        "seed_urls": ["https://aaa.com", "https://bbb.net"],
+        "discover": True, "extract_js": True, "crawl": True,
+        "paths": False, "keys": False, "patterns": False, "smtp": False,
+        "api_key": False, "extensions": False, "validate": False,
+        "deduplicate": True,
+    }
+    out = gen.build_url_list(settings, prov_map=pmap)
+
+    # Chaque seed traité exactement une fois par source (aucun doublon/oubli).
+    assert sorted(calls["robots"]) == ["https://aaa.com", "https://bbb.net"]
+    assert sorted(calls["crawl"]) == ["https://aaa.com", "https://bbb.net"]
+    # Les découvertes des DEUX seeds sont présentes dans la sortie fusionnée.
+    assert "https://aaa.com/page-a.com" in out
+    assert "https://bbb.net/page-b.net" in out
+    assert "https://aaa.com/api/js-a.com" in out
+    assert "https://bbb.net/api/js-b.net" in out
+    # Provenance correcte sur une URL de crawl.
+    assert "crawl" in pmap["https://aaa.com/page-a.com"]["sources"]
+
+
 # --- ranking.py : score d'exposition -----------------------------------------------
 
 def test_site_scores_only_counts_live():

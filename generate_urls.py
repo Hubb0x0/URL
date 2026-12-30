@@ -1118,27 +1118,52 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
             note("katana_missing", 0)
 
     if g("discover") or g("extract_js") or g("crawl"):
-        # Progression PAR source : chaque appel réseau peut être lent (crawl
-        # jusqu'à max_pages, sitemaps récursifs...), donc on signale l'étape en
-        # cours *avant* l'appel pour que l'UI ne reste pas figée sur l'étape
-        # précédente.
-        for base in list(urls):
-            if g("discover"):
-                note("discover", len(discovered))
+        # robots/sitemap, extraction JS et crawl visent les SEEDS (cibles
+        # autorisées) et sont des appels réseau indépendants et lents (crawl
+        # jusqu'à max_pages, sitemaps récursifs...). On les parallélise PAR SEED
+        # via un pool borné (discover_workers, déf. 5) : chaque tâche fait ses
+        # fetchs, la fusion (ajout + provenance) reste sur le thread principal
+        # dans l'ordre des seeds -> sortie identique au mode série. Les fetchers
+        # échouent silencieusement (listes vides), donc la concurrence ne change
+        # pas la sémantique.
+        want_disc, want_js, want_crawl = g("discover"), g("extract_js"), g("crawl")
+        crawl_depth, max_pages = g("crawl_depth") or 2, g("max_pages") or 100
+
+        def _discover_one(base: str) -> Dict[str, Any]:
+            res: Dict[str, Any] = {"robots": [], "sitemap": [], "js": [], "crawl": []}
+            if want_disc:
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
-                add(paths, "robots")
+                res["robots"] = paths
+                sm_urls: List[str] = []
                 for sm in sitemaps:
-                    add(discovery.fetch_sitemap_urls(sm, user_agent=ua), "sitemap")
-                add(discovery.fetch_sitemap_urls(
-                    base.rstrip("/") + "/sitemap.xml", user_agent=ua), "sitemap")
-            if g("extract_js"):
+                    sm_urls.extend(discovery.fetch_sitemap_urls(sm, user_agent=ua))
+                sm_urls.extend(discovery.fetch_sitemap_urls(
+                    base.rstrip("/") + "/sitemap.xml", user_agent=ua))
+                res["sitemap"] = sm_urls
+            if want_js:
+                res["js"] = discovery.extract_js_endpoints(base, user_agent=ua)
+            if want_crawl:
+                res["crawl"] = discovery.crawl(
+                    base, max_depth=crawl_depth, max_pages=max_pages, user_agent=ua)
+            return res
+
+        seeds_in = list(urls)
+        workers = max(1, min(len(seeds_in), int(g("discover_workers") or 5)))
+        note("discover", len(discovered))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as _ex:
+            discover_results = list(_ex.map(_discover_one, seeds_in))
+        for res in discover_results:
+            if want_disc:
+                note("discover", len(discovered))
+                add(res["robots"], "robots")
+                add(res["sitemap"], "sitemap")
+            if want_js:
                 note("extract_js", len(discovered))
-                add(discovery.extract_js_endpoints(base, user_agent=ua), "js")
-            if g("crawl"):
+                add(res["js"], "js")
+            if want_crawl:
                 note("crawl", len(discovered))
-                add(discovery.crawl(
-                    base, max_depth=g("crawl_depth") or 2,
-                    max_pages=g("max_pages") or 100, user_agent=ua), "crawl")
+                add(res["crawl"], "crawl")
         note("discover_done", len(discovered))
 
     if g("common_crawl") or g("wayback") or g("crt_sh"):

@@ -225,6 +225,7 @@ def validate_urls_async(
     user_agent: str = DEFAULT_USER_AGENT,
     verify_tls: bool = True,
     calibrate: bool = True,
+    on_progress=None,
 ) -> Dict[str, Dict[str, Any]]:
     """Validation asynchrone (aiohttp) : passe à l'échelle de milliers d'URL."""
     import asyncio
@@ -277,9 +278,16 @@ def validate_urls_async(
         headers = {"User-Agent": user_agent} if user_agent else {}
         async with aiohttp.ClientSession(headers=headers) as session:
             tasks = [fetch(session, sem, u) for u in urls]
+            done = 0
             for coro in asyncio.as_completed(tasks):
                 res = await coro
                 results[res["url"]] = res
+                done += 1
+                if on_progress:
+                    try:
+                        on_progress(done)
+                    except Exception:
+                        pass
 
     asyncio.run(run())
     return results

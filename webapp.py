@@ -194,10 +194,15 @@ def _snapshot_diff(current_dir: str, rows: list) -> dict:
 
 
 def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
-    def progress(stage, count):
+    def progress(stage, count, total=None):
+        pct, label = generate_urls.stage_progress(stage, count, total)
+        # Barre dans le terminal où tourne « --serve ».
+        generate_urls.render_terminal_bar(stage, count, total)
         with _LOCK:
             _JOBS[job_id]["stage"] = stage
             _JOBS[job_id]["count"] = count
+            _JOBS[job_id]["percent"] = pct
+            _JOBS[job_id]["label"] = label
     try:
         out = generate_urls.run_pipeline(settings, progress=progress)
         pmap = out.get("provenance") or {}
@@ -256,10 +261,13 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                 sites=out["sites"], total=len(rows),
                 clusters=clusters, inventaire=inventaire, scope=scope,
                 evolution=evolution, saved_dir=saved,
-                feed=feed, feed_stats=feed_stats
+                feed=feed, feed_stats=feed_stats,
+                percent=100, label="terminé",
             )
+        generate_urls.render_terminal_bar("done")
     except Exception as e:  # ne jamais laisser le job pendre
         logp = _log_error("scan générateur", e)
+        generate_urls.render_terminal_bar("done")
         with _LOCK:
             _JOBS[job_id].update(done=True, error=f"{type(e).__name__}: {e}", log=logp)
 
@@ -282,10 +290,12 @@ def _run_veille_job(job_id: str, cfg: Dict[str, Any]) -> None:
     # monitor/sentinel/report_mod/integrations sont importés en tête de module
     # (thread principal) — jamais ici, pour ne pas interbloquer le verrou
     # d'import depuis ce thread enfant.
-    def progress(stage, count):
+    _VPCT = {"start": 2, "discover": 15, "probe": 55, "nuclei": 90}
+    def progress(stage, count, total=None):
         with _LOCK:
             _JOBS[job_id]["stage"] = stage
             _JOBS[job_id]["count"] = count
+            _JOBS[job_id]["percent"] = _VPCT.get(stage, 0)
     try:
         targets = [t for t in (sentinel._norm(x) for x in cfg["targets"]) if t]
         if not targets:
@@ -311,7 +321,8 @@ def _run_veille_job(job_id: str, cfg: Dict[str, Any]) -> None:
             _JOBS[job_id].update(
                 done=True, kind="veille", changes=changes, nuclei=nuclei,
                 first_run=result["first_run"], stopped=result["stopped"],
-                budget=result["budget"], targets=len(targets), report=rep)
+                budget=result["budget"], targets=len(targets), report=rep,
+                percent=100)
     except Exception as e:  # ne jamais laisser le job pendre
         logp = _log_error("veille", e)
         with _LOCK:
@@ -507,6 +518,10 @@ def serve(host: str = "127.0.0.1", port: int = 8711) -> None:
         return
     url = f"http://{host}:{port}"
     print(f"Interface web : {url}  (Ctrl+C pour arrêter)")
+    # On coupe le journal de requêtes de Werkzeug (sinon « GET /status » défile
+    # 2x/s et masque la barre de progression) ; les erreurs restent affichées.
+    import logging
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
     try:
         import webbrowser
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
@@ -659,6 +674,12 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 
   <div class="main">
     <div class="status" id="status">Prêt. Choisissez des seeds et des sources, puis « Lancer ».</div>
+    <div id="barwrap" style="display:none;margin:6px 0 10px">
+      <div style="height:12px;border-radius:7px;background:var(--line);overflow:hidden">
+        <div id="bar" style="height:100%;width:0%;border-radius:7px;background:linear-gradient(90deg,#3b82f6,#22d3ee);transition:width .3s ease"></div>
+      </div>
+      <div id="barpct" style="font-size:12px;color:var(--muted);margin-top:3px">0 %</div>
+    </div>
     <div class="cards" id="cards" style="display:none">
       <div class="card"><div class="n" id="c-total">0</div><div class="l">URL</div></div>
       <div class="card"><div class="n" id="c-live" style="color:var(--ok)">0</div><div class="l">🟢 accessibles</div></div>
@@ -819,13 +840,21 @@ async function launch(){
     'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
-  setStatus('Lancement…');
+  setStatus('Lancement…');setBar(0,true);
   let r=await fetch('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   let j=await r.json();
-  if(j.error){setStatus('⚠ '+j.error);document.getElementById('go').disabled=false;return;}
+  if(j.error){setStatus('⚠ '+j.error);setBar(0,false);document.getElementById('go').disabled=false;return;}
   poll(j.job_id);
 }
 function setStatus(t){document.getElementById('status').textContent=t;}
+function setBar(pct,show){
+  const w=document.getElementById('barwrap');
+  if(show===false){w.style.display='none';return;}
+  w.style.display='block';
+  const p=Math.max(0,Math.min(100,Math.round(pct||0)));
+  document.getElementById('bar').style.width=p+'%';
+  document.getElementById('barpct').textContent=p+' %';
+}
 const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignoré)',
   discover:'robots/sitemap…',extract_js:'extraction JS…',crawl:'crawl en cours…',
   discover_done:'découverte',common_crawl:'Common Crawl…',wayback:'Wayback…',
@@ -835,9 +864,14 @@ const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignor�
   generated:'génération',validating:'validation en cours',correlate:'corrélation…'};
 async function poll(id){
   let r=await fetch('/status/'+id);let j=await r.json();
-  if(j.error){setStatus('⚠ '+j.error+(j.log?('  •  détails : '+j.log):''));document.getElementById('go').disabled=false;return;}
-  if(!j.done){setStatus('… '+(STAGE[j.stage]||j.stage)+(j.count?' ('+j.count+')':''));
+  if(j.error){setStatus('⚠ '+j.error+(j.log?('  •  détails : '+j.log):''));setBar(0,false);document.getElementById('go').disabled=false;return;}
+  if(!j.done){
+    const lbl=j.label||STAGE[j.stage]||j.stage||'';
+    const pct=(typeof j.percent==='number')?j.percent:0;
+    setStatus('… '+lbl+'  —  '+Math.round(pct)+' %');
+    setBar(pct,true);
     setTimeout(()=>poll(id),500);return;}
+  setBar(0,false);
   document.getElementById('go').disabled=false;
   DATA.rows=j.rows||[];DATA.sites=j.sites||[];DATA.clusters=j.clusters||[];DATA.inventaire=j.inventaire||{};
   DATA.scope=j.scope||{};DATA.feed=j.feed||[];DATA.feed_stats=j.feed_stats||{};

@@ -1061,6 +1061,76 @@ def _registrable(netloc: str) -> str:
     return ".".join(labels[-2:])
 
 
+# --- Progression : modèle commun terminal + web ----------------------------
+# Jalons de pourcentage par étape. La découverte passive est rapide, la
+# validation est le gros du temps -> plus large bande, interpolée avec
+# (count/total) pour une barre qui bouge vraiment. Source unique de vérité :
+# le terminal (render_terminal_bar) ET le web (via /status.percent) l'utilisent.
+_STAGE_PCT = {
+    "start": 2, "seeds": 3, "katana": 5, "katana_missing": 5,
+    "discover": 10, "extract_js": 15, "crawl": 20, "discover_done": 22,
+    "archives": 24, "common_crawl": 26, "wayback": 30, "crtsh": 34,
+    "dns_brute": 40, "dns_brute_done": 46,
+    "param_fuzz": 50, "param_fuzz_done": 56, "generated": 58,
+    "validating": 60, "correlate": 95, "done": 100,
+}
+_STAGE_LABEL = {
+    "start": "démarrage…", "seeds": "seeds", "katana": "katana…",
+    "katana_missing": "katana absent (ignoré)",
+    "discover": "robots/sitemap…", "extract_js": "extraction JS…",
+    "crawl": "crawl en cours…", "discover_done": "découverte",
+    "archives": "archives…", "common_crawl": "Common Crawl…",
+    "wayback": "Wayback…", "crtsh": "crt.sh… (peut être long)",
+    "dns_brute": "brute DNS des sous-domaines…", "dns_brute_done": "brute DNS",
+    "param_fuzz": "fuzzing des paramètres…", "param_fuzz_done": "fuzzing params",
+    "generated": "génération", "validating": "validation en cours",
+    "correlate": "corrélation…", "done": "terminé",
+}
+_VALIDATE_BAND = (60, 92)  # bande réservée à la validation (interpolée count/total)
+
+
+def stage_progress(stage, count=0, total=None):
+    """(stage, count, total) -> (percent:int 0-100, label:str)."""
+    pct = _STAGE_PCT.get(stage, 0)
+    label = _STAGE_LABEL.get(stage, stage or "")
+    if stage == "validating" and total:
+        lo, hi = _VALIDATE_BAND
+        frac = max(0.0, min(1.0, (count or 0) / total))
+        pct = int(lo + (hi - lo) * frac)
+        label = "validation %d/%d" % (count or 0, total)
+    return max(0, min(100, pct)), label
+
+
+_LAST_BAR_PCT = {"v": -1}
+
+
+def render_terminal_bar(stage, count=0, total=None, width=28, stream=None):
+    """Barre de progression sur une seule ligne (stderr). Rafraîchit via '\\r'
+    dans un terminal ; une ligne par palier dans un fichier de log. Appeler avec
+    stage='done' pour terminer la ligne."""
+    stream = stream or sys.stderr
+    pct, label = stage_progress(stage, count, total)
+    done = (stage == "done")
+    if not done and pct == _LAST_BAR_PCT["v"]:
+        return  # rien de neuf : on n'inonde pas la sortie
+    _LAST_BAR_PCT["v"] = -1 if done else pct
+    try:
+        tty = stream.isatty()
+    except Exception:
+        tty = False
+    try:
+        if tty:
+            filled = int(width * pct / 100)
+            bar = "#" * filled + "-" * (width - filled)
+            stream.write("\r[%s] %3d%%  %-34.34s%s" % (
+                bar, pct, label, "\n" if done else ""))
+        else:
+            stream.write("[%3d%%] %s\n" % (pct, label))
+        stream.flush()
+    except Exception:
+        pass
+
+
 def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
                    cert_links_out=None, scope_out=None) -> List[str]:
     """Construit la liste d'URL agrégée (seeds + katana + passif + variantes).
@@ -1077,9 +1147,9 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
     découverte -> c'est le périmètre autorisé pour la validation active.
     Pas de validation ni d'écriture de fichier ici.
     """
-    def note(stage, count):
+    def note(stage, count, total=None):
         if progress:
-            progress(stage, count)
+            progress(stage, count, total)
 
     def add(urls_list, source):
         """Ajoute à `discovered` et étiquette la provenance (si demandée)."""
@@ -1404,26 +1474,42 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     results = None
     if settings.get("validate") and urls:
         targets = sorted(in_scope) if scope_enforce else urls
+        total_t = len(targets)
         if progress:
-            progress("validating", len(targets))
+            progress("validating", 0, total_t)
         calibrate = settings.get("calibrate", True)
+        ua_v = settings.get("user_agent") or validation.DEFAULT_USER_AGENT
+        # Progression diffusée au fil des URL validées (barre qui bouge). On ne
+        # notifie qu'à chaque ~1 % pour ne pas marteler l'UI / le terminal.
+        _step = max(1, total_t // 100)
+
+        def _vprog(done_n):
+            if progress and (done_n % _step == 0 or done_n == total_t):
+                progress("validating", done_n, total_t)
+
         if settings.get("async_mode") and validation.async_available():
             results = validation.validate_urls_async(
                 targets, timeout=settings.get("validate_timeout", 5),
                 concurrency=settings.get("async_concurrency", 100),
-                user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
+                user_agent=ua_v,
                 verify_tls=settings.get("verify_tls", True),
                 calibrate=calibrate,
+                on_progress=_vprog,
             )
         else:
-            results = validation.validate_urls(
+            results = {}
+            _done = 0
+            for _r in validation.validate_urls_iter(
                 targets, timeout=settings.get("validate_timeout", 5),
                 threads=settings.get("threads", 10),
                 delay=settings.get("delay", 0.0),
-                user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
+                user_agent=ua_v,
                 verify_tls=settings.get("verify_tls", True),
                 calibrate=calibrate,
-            )
+            ):
+                results[_r["url"]] = _r
+                _done += 1
+                _vprog(_done)
     sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
 
     # --- Flux clearkey : liste réduite, diverse, « risque d'abord » -----------

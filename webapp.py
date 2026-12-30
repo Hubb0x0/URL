@@ -42,6 +42,7 @@ except ImportError:
 _JOBS: Dict[str, Dict[str, Any]] = {}
 _LOCK = threading.Lock()
 _MAX_JOBS = 40  # borne la mémoire : on purge les jobs terminés au-delà
+_ROWS_PREVIEW = 2000  # /status ne renvoie qu'un aperçu ; l'export complet se télécharge depuis le disque
 
 
 def _prune_jobs() -> None:
@@ -229,9 +230,18 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                     _json.dumps(evolution, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception:
                 pass
+        # Ne PAS garder les dizaines de milliers de lignes en mémoire ni les
+        # renvoyer à chaque poll : c'est ce qui faisait ramer le navigateur
+        # (payload de centaines de Mo, parsé à chaque sondage) et gonfler la
+        # RAM du serveur. On ne conserve qu'un aperçu ; l'export complet se
+        # télécharge depuis les fichiers déjà écrits (saved_dir). Si l'écriture
+        # disque a échoué, on garde les lignes entières en secours.
+        preview = rows[:_ROWS_PREVIEW] if saved else rows
         with _LOCK:
             _JOBS[job_id].update(
-                done=True, rows=rows, sites=out["sites"], total=len(rows),
+                done=True, rows=preview, rows_total=len(rows),
+                rows_truncated=bool(saved and len(rows) > _ROWS_PREVIEW),
+                sites=out["sites"], total=len(rows),
                 clusters=clusters, inventaire=inventaire, scope=scope,
                 evolution=evolution, saved_dir=saved,
                 feed=feed, feed_stats=feed_stats
@@ -435,6 +445,36 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
                 return jsonify(error="job inconnu"), 404
             return jsonify(job)
 
+    @app.route("/download/<job_id>/<name>")
+    def download(job_id, name):
+        # Export complet servi EN STREAMING depuis les fichiers déjà écrits sur
+        # le disque : le navigateur ne reçoit plus jamais les dizaines de
+        # milliers de lignes d'un bloc. `name` est restreint à une liste
+        # blanche, donc aucune traversée de chemin n'est possible.
+        allowed = {"urls.txt", "urls.csv", "sites.csv", "correlation.csv",
+                   "clearkey-feed.txt", "diff.json", "scan.json"}
+        if name not in allowed:
+            return jsonify(error="fichier inconnu"), 404
+        with _LOCK:
+            job = _JOBS.get(job_id)
+            saved = job.get("saved_dir") if job else None
+        if not saved:
+            return jsonify(error="job inconnu ou non enregistré"), 404
+        p = (Path(saved) / name).resolve()
+        if not p.is_file():
+            return jsonify(error="fichier absent"), 404
+
+        def _stream():
+            with open(p, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        resp = Response(_stream(), mimetype="application/octet-stream")
+        resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
+        return resp
+
     return app
 
 
@@ -625,6 +665,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
       <div class="sec"><h3>Inventaire des URL</h3>
         <div class="exp"><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
         <a onclick="dl('urls','json')">JSON</a></div></div>
+      <p class="hint" id="urlsNote" style="margin:4px 0 8px;display:none"></p>
       <input class="filter" type="text" id="flt" placeholder="filtrer…" oninput="renderUrls()">
       <table id="urlsTbl"><thead><tr>
         <th onclick="sortT('urls',0)">URL</th><th onclick="sortT('urls',1)">État</th>
@@ -661,7 +702,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
   </div>
 </div>
 <script>
-let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{},feed:[],feed_stats:{}}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
+let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{},feed:[],feed_stats:{},job:'',rows_total:0,rows_truncated:false}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){
@@ -752,17 +793,18 @@ async function poll(id){
   document.getElementById('go').disabled=false;
   DATA.rows=j.rows||[];DATA.sites=j.sites||[];DATA.clusters=j.clusters||[];DATA.inventaire=j.inventaire||{};
   DATA.scope=j.scope||{};DATA.feed=j.feed||[];DATA.feed_stats=j.feed_stats||{};
+  DATA.job=id;DATA.rows_total=(j.rows_total!=null)?j.rows_total:DATA.rows.length;DATA.rows_truncated=!!j.rows_truncated;
   const et=(DATA.inventaire.etats)||{};
   const live=(et.live!=null)?et.live:DATA.rows.filter(x=>x.state==='live').length;
   const known=(et.known!=null)?et.known:DATA.rows.filter(x=>x.state==='known').length;
   const dead=(et.dead!=null)?et.dead:DATA.rows.filter(x=>x.state==='dead').length;
   const hors=DATA.scope.enforce?(DATA.scope.hors||0):0;
-  setStatus('Terminé — '+DATA.rows.length+' URL, '+live+' accessibles, '+known+' connues/historiques.'
+  setStatus('Terminé — '+DATA.rows_total+' URL, '+live+' accessibles, '+known+' connues/historiques.'
     +(DATA.scope.enforce?('  •  validation active : '+(DATA.scope.cibles||0)+' cibles autorisées, '+hors+' tiers listés (non sondés)'):'')
     +((DATA.feed&&DATA.feed.length)?('  •  flux clearkey : '+DATA.feed.length+' URL'):'')
     +(j.saved_dir?('  •  enregistré dans '+j.saved_dir):''));
   document.getElementById('cards').style.display='flex';
-  document.getElementById('c-total').textContent=DATA.rows.length;
+  document.getElementById('c-total').textContent=DATA.rows_total;
   document.getElementById('c-live').textContent=live;
   document.getElementById('c-known').textContent=known;
   document.getElementById('c-dead').textContent=dead;
@@ -837,6 +879,10 @@ function renderSites(){
 function renderUrls(){
   if(!DATA.rows.length)return;
   document.getElementById('urlsBox').style.display='block';
+  const note=document.getElementById('urlsNote');
+  if(DATA.rows_truncated){note.style.display='block';
+    note.textContent='Aperçu des '+DATA.rows.length+' premières URL sur '+DATA.rows_total+' au total — le filtre et le tri portent sur cet aperçu. Export complet via TXT / CSV / JSON.';}
+  else{note.style.display='none';}
   let f=(document.getElementById('flt').value||'').toLowerCase();
   let rows=DATA.rows.filter(x=>!f||x.url.toLowerCase().includes(f));
   rows.sort((a,b)=>cmp(a,b,urlSort,['url','state','provenance','first_seen','status','criticality']));
@@ -864,6 +910,15 @@ function dl(which,fmt){
   else if(which==='diff'){name='diff.json';txt=JSON.stringify(DATA.evolution||{},null,2);}
   else if(which==='feed'){name='clearkey-feed.txt';txt=(DATA.feed||[]).join('\n');}
   else{
+    // Export complet des URL : téléchargé depuis les fichiers du scan (disque)
+    // via /download, pour ne pas reconstruire des dizaines de milliers de
+    // lignes dans le navigateur. Repli client-side sur l'aperçu si le job n'a
+    // pas de dossier enregistré.
+    if(DATA.job){
+      const file=(fmt==='txt')?'urls.txt':(fmt==='json')?'scan.json':'urls.csv';
+      const a=document.createElement('a');a.href='/download/'+encodeURIComponent(DATA.job)+'/'+file;
+      a.download=file;document.body.appendChild(a);a.click();a.remove();return;
+    }
     if(fmt==='txt'){name='urls.txt';txt=DATA.rows.map(x=>x.url).join('\n');}
     else if(fmt==='json'){name='urls.json';txt=JSON.stringify(DATA.rows,null,2);}
     else{name='urls.csv';txt='url,etat,provenance,fiabilite,premiere_vue,derniere_vue,sources,status,criticality,valid\n'+DATA.rows.map(x=>

@@ -352,6 +352,15 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "async_mode": bool(data.get("async_mode")),
         "async_concurrency": int(data.get("async_concurrency") or 100),
         "rank": True,
+        # Scan actif ciblé (opt-in). Cadré sur le périmètre : apex déclarés pour
+        # le brute DNS, URL en périmètre pour le fuzzing de paramètres.
+        "dns_brute": bool(data.get("dns_brute")),
+        "dns_brute_wordlist": (data.get("dns_brute_wordlist") or "").strip() or None,
+        "dns_brute_workers": int(data.get("dns_brute_workers") or 32),
+        "param_fuzz": bool(data.get("param_fuzz")),
+        "param_fuzz_wordlist": (data.get("param_fuzz_wordlist") or "").strip() or None,
+        "param_fuzz_max_urls": int(data.get("param_fuzz_max_urls") or 20),
+        "param_fuzz_batch": int(data.get("param_fuzz_batch") or 40),
         # Corrélation (regroupement par organisation). La résolution DNS reste
         # passive ; décochable via les options avancées.
         "correlate": bool(data.get("correlate", True)),
@@ -576,6 +585,19 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <label class="chk"><input type="checkbox" id="katana"> katana (crawl profond)</label>
     <label class="chk"><input type="checkbox" id="crawl"> crawler intégré (same-origin)</label>
 
+    <h2>Scan actif ciblé</h2>
+    <p class="hint">⚠ Uniquement sur des cibles que vous possédez ou êtes autorisé à tester.
+      Cadré sur le périmètre : le brute DNS ne vise que les apex <b>déclarés</b>, le fuzzing
+      que les URL <b>en périmètre</b>. Non activé par les profils — à cocher soi-même.</p>
+    <label class="chk"><input type="checkbox" id="dns_brute"> brute-force DNS des sous-domaines (résolution seule)</label>
+    <input type="text" id="dns_brute_wordlist" placeholder="wordlists/subdomains.txt" style="margin:4px 0">
+    <label class="chk"><input type="checkbox" id="param_fuzz"> fuzzing des paramètres réfléchis (style Arjun)</label>
+    <input type="text" id="param_fuzz_wordlist" placeholder="wordlists/params.txt" style="margin:4px 0">
+    <div class="row">
+      <input type="number" id="param_fuzz_max_urls" value="20" placeholder="max URL" style="max-width:90px">
+      <input type="number" id="param_fuzz_batch" value="40" placeholder="lot params" style="max-width:90px">
+    </div>
+
     <h2>Sources passives</h2>
     <label class="chk"><input type="checkbox" id="common_crawl"> Common Crawl</label>
     <label class="chk"><input type="checkbox" id="wayback"> Wayback Machine</label>
@@ -769,6 +791,7 @@ async function launch(){
   const ids=['seeds','tranco','tranco_top','fetch_tranco','domcop','majestic','umbrella','fetch_domcop',
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
+    'dns_brute','dns_brute_wordlist','param_fuzz','param_fuzz_wordlist','param_fuzz_max_urls','param_fuzz_batch',
     'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra',
     'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets'];
   const body={};ids.forEach(i=>body[i]=val(i));
@@ -784,6 +807,8 @@ const STAGE={seeds:'seeds',katana:'katana',katana_missing:'katana absent (ignor�
   discover:'robots/sitemap…',extract_js:'extraction JS…',crawl:'crawl en cours…',
   discover_done:'découverte',common_crawl:'Common Crawl…',wayback:'Wayback…',
   crtsh:'crt.sh… (peut être long)',archives:'archives',
+  dns_brute:'brute DNS des sous-domaines…',dns_brute_done:'brute DNS',
+  param_fuzz:'fuzzing des paramètres…',param_fuzz_done:'fuzzing params',
   generated:'génération',validating:'validation en cours',correlate:'corrélation…'};
 async function poll(id){
   let r=await fetch('/status/'+id);let j=await r.json();

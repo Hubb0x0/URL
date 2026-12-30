@@ -12,6 +12,7 @@ import ranking
 import discovery
 import generate_urls as gen
 import provenance
+import activescan
 
 
 # --- sources.py : listes classées -------------------------------------------------
@@ -320,3 +321,136 @@ def test_pas_de_pagination_par_defaut():
     assert not any("/page/" in u or "/v1" in u for u in out)
     deep = gen.generate_path_variations(["https://a.com"], depth=2, paths=[".env"])
     assert any("/page/1" in u for u in deep)
+
+
+# --- activescan.py : scan actif cadré sur le périmètre ----------------------
+
+def test_dns_bruteforce_keeps_only_resolving_hosts():
+    # Résolveur injecté : seuls www et api "résolvent" ; dev est rejeté.
+    resolved = {"www.example.com": "1.2.3.4", "api.example.com": "1.2.3.5"}
+
+    def fake_resolve(host):
+        return resolved.get(host)
+
+    out = activescan.dns_bruteforce(
+        ["example.com"], ["www", "api", "dev"], resolve_func=fake_resolve)
+    assert out == ["https://api.example.com", "https://www.example.com"]
+
+
+def test_dns_bruteforce_only_brutes_given_apexes():
+    # Le module ne fabrique de candidats QUE pour les apex reçus (= autorisés).
+    seen = []
+
+    def fake_resolve(host):
+        seen.append(host)
+        return None  # rien ne résout : sortie vide
+
+    out = activescan.dns_bruteforce(
+        ["example.com"], ["www", "mail"], resolve_func=fake_resolve)
+    assert out == []
+    assert sorted(seen) == ["mail.example.com", "www.example.com"]
+    # Aucun hôte d'un autre apex n'a été testé.
+    assert all(h.endswith(".example.com") for h in seen)
+
+
+def test_dns_bruteforce_empty_inputs_return_empty():
+    assert activescan.dns_bruteforce([], ["www"], resolve_func=lambda h: "1.1.1.1") == []
+    assert activescan.dns_bruteforce(["x.com"], [], resolve_func=lambda h: "1.1.1.1") == []
+
+
+def test_param_fuzz_finds_only_reflected_params():
+    # La doublure renvoie une page qui "reflète" le marqueur UNIQUEMENT quand le
+    # paramètre "q" est présent ; dichotomie sur tout un lot.
+    def fake_fetch(full_url):
+        # full_url contient q=<marqueur> -> on renvoie le marqueur dans la page.
+        from urllib.parse import urlsplit, parse_qs
+        qs = parse_qs(urlsplit(full_url).query)
+        vals = qs.get("q")
+        if vals:
+            return "<html>echo " + vals[0] + "</html>"
+        return "<html>rien</html>"
+
+    params = ["a", "b", "q", "c", "d", "e"]
+    out = activescan.param_fuzz(
+        ["https://example.com/search"], params, batch=3, marker="zqMARKER",
+        fetch_func=fake_fetch)
+    assert out == ["https://example.com/search?q=zqMARKER"]
+
+
+def test_param_fuzz_respects_max_urls():
+    fuzzed = []
+
+    def fake_fetch(full_url):
+        from urllib.parse import urlsplit
+        fuzzed.append(urlsplit(full_url).path)
+        return "rien"  # aucun reflet
+
+    urls = ["https://example.com/a", "https://example.com/b", "https://example.com/c"]
+    activescan.param_fuzz(urls, ["x"], max_urls=2, fetch_func=fake_fetch)
+    # Seuls les 2 premiers chemins ont été sondés (max_urls respecté).
+    assert set(fuzzed) == {"/a", "/b"}
+
+
+def test_param_fuzz_preserves_existing_query():
+    def fake_fetch(full_url):
+        from urllib.parse import urlsplit, parse_qs
+        qs = parse_qs(urlsplit(full_url).query)
+        return "echo " + qs["token"][0] if "token" in qs else "rien"
+
+    out = activescan.param_fuzz(
+        ["https://example.com/p?lang=fr"], ["token"], marker="zqM", fetch_func=fake_fetch)
+    assert len(out) == 1
+    assert "lang=fr" in out[0] and "token=zqM" in out[0]
+
+
+def test_run_pipeline_dns_brute_confined_to_scope(monkeypatch):
+    # Le brute DNS ne reçoit QUE les apex déclarés (périmètre), et son résultat
+    # rejoint les URL avec la provenance "dns_brute".
+    captured = {}
+
+    def fake_brute(apexes, labels, **k):
+        captured["apexes"] = list(apexes)
+        return ["https://admin.example.com"]
+
+    monkeypatch.setattr(activescan, "dns_bruteforce", fake_brute)
+    # Pas de réseau : pas de wordlist chargée via disque -> on injecte des labels.
+    monkeypatch.setattr(gen.discovery, "load_wordlist", lambda p: ["admin"])
+
+    settings = {
+        "seed_urls": ["https://example.com"],
+        "paths": False, "keys": False, "patterns": False, "smtp": False,
+        "api_key": False, "extensions": False, "validate": False,
+        "correlate": False, "rank": False,
+        "dns_brute": True, "dns_brute_wordlist": "whatever",
+    }
+    out = gen.run_pipeline(settings)
+    assert captured["apexes"] == ["example.com"]
+    assert "https://admin.example.com" in out["urls"]
+    assert "dns_brute" in out["provenance"]["https://admin.example.com"]["sources"]
+    # L'hôte bruté est un sous-domaine de l'apex autorisé -> dans le périmètre.
+    assert out["scope"]["enforce"] is True
+
+
+def test_run_pipeline_param_fuzz_confined_to_in_scope(monkeypatch):
+    # Le fuzzing ne reçoit que des URL EN PÉRIMÈTRE et ses candidats sont tagués.
+    captured = {}
+
+    def fake_fuzz(urls, params, **k):
+        captured["urls"] = list(urls)
+        return ["https://example.com/?q=zqM"]
+
+    monkeypatch.setattr(activescan, "param_fuzz", fake_fuzz)
+    monkeypatch.setattr(gen.discovery, "load_wordlist", lambda p: ["q"])
+
+    settings = {
+        "seed_urls": ["https://example.com"],
+        "paths": False, "keys": False, "patterns": False, "smtp": False,
+        "api_key": False, "extensions": False, "validate": False,
+        "correlate": False, "rank": False,
+        "param_fuzz": True, "param_fuzz_wordlist": "whatever",
+    }
+    out = gen.run_pipeline(settings)
+    # Toutes les cibles passées au fuzzer sont dans le périmètre déclaré.
+    assert all("example.com" in u for u in captured["urls"])
+    assert "https://example.com/?q=zqM" in out["urls"]
+    assert "param_fuzz" in out["provenance"]["https://example.com/?q=zqM"]["sources"]

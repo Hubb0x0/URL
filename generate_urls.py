@@ -18,6 +18,7 @@ import requests
 from jinja2 import Template
 
 import discovery
+import activescan
 import validation
 import katana
 import ranking
@@ -345,6 +346,65 @@ Examples:
         type=str,
         default="katana",
         help="Path to the katana binary (default: katana in PATH)",
+    )
+
+    # --- Scan actif ciblé (strictement cadré sur le périmètre autorisé) ---
+    # Ces deux options ne touchent QUE les cibles déclarées (apex du périmètre /
+    # URL déjà en périmètre). À n'utiliser que sur des cibles que vous possédez
+    # ou êtes autorisé à tester.
+    parser.add_argument(
+        "--dns-brute",
+        dest="dns_brute",
+        action="store_true",
+        help="Brute-force DNS des sous-domaines des apex DÉCLARÉS (résolution seule, pas de HTTP)",
+    )
+    parser.add_argument(
+        "--dns-brute-wordlist",
+        dest="dns_brute_wordlist",
+        type=str,
+        default=None,
+        help="Wordlist de labels de sous-domaines (défaut : wordlists/subdomains.txt)",
+    )
+    parser.add_argument(
+        "--dns-brute-workers",
+        dest="dns_brute_workers",
+        type=int,
+        default=32,
+        help="Résolutions DNS concurrentes pour --dns-brute (défaut : 32)",
+    )
+    parser.add_argument(
+        "--param-fuzz",
+        dest="param_fuzz",
+        action="store_true",
+        help="Découvre les paramètres de requête réfléchis sur les URL EN PÉRIMÈTRE (style Arjun)",
+    )
+    parser.add_argument(
+        "--param-fuzz-wordlist",
+        dest="param_fuzz_wordlist",
+        type=str,
+        default=None,
+        help="Wordlist de noms de paramètres (défaut : wordlists/params.txt)",
+    )
+    parser.add_argument(
+        "--param-fuzz-max-urls",
+        dest="param_fuzz_max_urls",
+        type=int,
+        default=20,
+        help="Nombre maximum d'URL à fuzzer en paramètres (défaut : 20)",
+    )
+    parser.add_argument(
+        "--param-fuzz-batch",
+        dest="param_fuzz_batch",
+        type=int,
+        default=40,
+        help="Taille de lot de paramètres par requête pour --param-fuzz (défaut : 40)",
+    )
+    parser.add_argument(
+        "--param-fuzz-workers",
+        dest="param_fuzz_workers",
+        type=int,
+        default=5,
+        help="URL fuzzées en parallèle pour --param-fuzz (défaut : 5)",
     )
 
     # --- Validation de vivacité (liveness) ---
@@ -1268,6 +1328,34 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
         ap = _registrable(urlparse(ensure_scheme(extra)).netloc)
         if ap:
             scope_apexes.add(ap)
+
+    # --- Scan actif 1/2 : brute-force DNS des sous-domaines (opt-in) ----------
+    # STRICTEMENT limité aux apex DÉCLARÉS (scope_apexes) : on ne brute jamais un
+    # hôte tiers ramené par la découverte. Résolution DNS seule (pas de HTTP) ;
+    # les hôtes qui résolvent sont des sous-domaines des apex autorisés, donc
+    # ils restent dans le périmètre et sont validés normalement ensuite.
+    if settings.get("dns_brute") and scope_apexes:
+        _dw = settings.get("dns_brute_wordlist") or str(
+            Path(__file__).resolve().parent / "wordlists" / "subdomains.txt")
+        try:
+            _labels = discovery.load_wordlist(_dw)
+        except OSError:
+            _labels = []
+        if _labels:
+            if progress:
+                progress("dns_brute", len(scope_apexes))
+            _hits = activescan.dns_bruteforce(
+                sorted(scope_apexes), _labels,
+                workers=settings.get("dns_brute_workers", 32),
+                timeout=settings.get("dns_brute_timeout", 3.0),
+            )
+            _seen = set(urls)
+            _new = [u for u in _hits if u not in _seen]
+            urls.extend(_new)
+            provenance.tag_many(pmap, _new, "dns_brute")
+            if progress:
+                progress("dns_brute_done", len(_new))
+
     # La validation ACTIVE (requêtes HTTP vers les cibles) reste cadrée sur le
     # périmètre autorisé : les hôtes tiers ramenés par la découverte sont
     # inventoriés passivement (listés, corrélés, datés) mais PAS sondés.
@@ -1276,6 +1364,43 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
         {u for u in urls if _registrable(urlparse(u).netloc) in scope_apexes}
         if scope_enforce else set(urls)
     )
+
+    # --- Scan actif 2/2 : fuzzing de paramètres réfléchis (opt-in) ------------
+    # Ne fuzze QUE des URL EN PÉRIMÈTRE (mêmes cibles autorisées que la
+    # validation). Les candidats url?param=<marqueur> trouvés rejoignent le
+    # périmètre et sont validés avec le reste.
+    if settings.get("param_fuzz"):
+        _pf_targets = sorted(in_scope) if scope_enforce else list(urls)
+        if _pf_targets:
+            _pw = settings.get("param_fuzz_wordlist") or str(
+                Path(__file__).resolve().parent / "wordlists" / "params.txt")
+            try:
+                _params = discovery.load_wordlist(_pw)
+            except OSError:
+                _params = []
+            if _params:
+                if progress:
+                    progress("param_fuzz", min(
+                        len(_pf_targets),
+                        settings.get("param_fuzz_max_urls", 20)))
+                _pf_hits = activescan.param_fuzz(
+                    _pf_targets, _params,
+                    max_urls=settings.get("param_fuzz_max_urls", 20),
+                    batch=settings.get("param_fuzz_batch", 40),
+                    workers=settings.get("param_fuzz_workers", 5),
+                    timeout=settings.get("validate_timeout", 8),
+                    user_agent=settings.get("user_agent") or validation.DEFAULT_USER_AGENT,
+                    verify_tls=settings.get("verify_tls", True),
+                )
+                _seen = set(urls)
+                _new = [u for u in _pf_hits if u not in _seen]
+                urls.extend(_new)
+                if scope_enforce:
+                    in_scope |= set(_new)
+                provenance.tag_many(pmap, _new, "param_fuzz")
+                if progress:
+                    progress("param_fuzz_done", len(_new))
+
     results = None
     if settings.get("validate") and urls:
         targets = sorted(in_scope) if scope_enforce else urls
@@ -1383,6 +1508,16 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "calibrate": not args.no_calibrate,
         "async_mode": args.async_mode, "async_concurrency": args.async_concurrency,
         "rank": args.rank_sites,
+        # Scan actif ciblé (opt-in explicite ; JAMAIS activé par --auto). Cadré
+        # sur le périmètre : apex déclarés pour le DNS, URL en périmètre pour les params.
+        "dns_brute": args.dns_brute,
+        "dns_brute_wordlist": args.dns_brute_wordlist,
+        "dns_brute_workers": args.dns_brute_workers,
+        "param_fuzz": args.param_fuzz,
+        "param_fuzz_wordlist": args.param_fuzz_wordlist,
+        "param_fuzz_max_urls": args.param_fuzz_max_urls,
+        "param_fuzz_batch": args.param_fuzz_batch,
+        "param_fuzz_workers": args.param_fuzz_workers,
     }
 
 

@@ -36,6 +36,10 @@ SOURCE_TIER: Dict[str, str] = {
     "js": "observed",
     "crawl": "observed",
     "katana": "observed",
+    # Scan actif (cadre sur le perimetre) : un hote qui RESOUT maintenant et un
+    # parametre qui SE REFLETE maintenant sont des observations recentes reelles.
+    "dns_brute": "observed",
+    "param_fuzz": "observed",
     "crtsh": "public",
     "wayback": "archive",
     "commoncrawl": "archive",

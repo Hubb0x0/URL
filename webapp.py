@@ -342,7 +342,9 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "discover": bool(data.get("discover")),
         "extract_js": bool(data.get("extract_js")),
         "crawl": bool(data.get("crawl")),
-        "crawl_depth": 2, "max_pages": 100,
+        # Crawl léger si l'utilisateur coche « crawl » manuellement (décoché en
+        # Complet) : clearkey refait le crawl profond en aval, inutile de doubler.
+        "crawl_depth": 1, "max_pages": 25,
         "common_crawl": bool(data.get("common_crawl")),
         "wayback": bool(data.get("wayback")),
         "cc_domain": (data.get("cc_domain") or "").strip() or None,
@@ -742,9 +744,14 @@ function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){
   // Un profil pré-coche les options avancées : le novice n'a rien à toucher.
   const full = (p==='complet');
-  ['katana','crawl','common_crawl','wayback','discover','extract_js','crt_sh',
+  // Crawl profond HTML retiré du Complet : clearkey (le scanner en aval) re-crawle
+  // chaque hôte lui-même, donc crawler ici est redondant et ralentit tout le monde.
+  // On garde discover (robots/sitemap) + extract_js, qui donnent des endpoints
+  // distincts que clearkey ne découvre pas seul.
+  ['katana','common_crawl','wayback','discover','extract_js','crt_sh',
    'smtp','extensions','api_key',
    'dns_brute','param_fuzz'].forEach(i=>setChk(i,full));
+  setChk('crawl',false);  // jamais coché d'office, même en Complet
   setChk('paths',true); setChk('validate',true);
   setChk('async_mode',true);  // validation async ON dans Rapide ET Complet
   document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';

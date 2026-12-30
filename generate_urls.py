@@ -1473,7 +1473,10 @@ def _settings_from_args(args) -> Dict[str, Any]:
     if getattr(args, "auto", False):
         # Profil « tout » : active toutes les sources + génération + validation,
         # pour n'avoir rien à cocher (pendant pour la veille planifiée).
-        args.katana = args.crawl = args.discover = args.extract_js = True
+        args.katana = args.discover = args.extract_js = True
+        # Crawl profond HTML retiré : clearkey (scanner en aval) re-crawle chaque
+        # hôte lui-même, donc crawler ici est redondant et ralentit tout.
+        args.crawl = False
         args.common_crawl = args.wayback = args.crt_sh = True
         args.paths = args.smtp = args.extensions = args.api_key = True
         args.validate = args.rank_sites = True

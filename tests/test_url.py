@@ -11,6 +11,7 @@ import sources
 import ranking
 import discovery
 import generate_urls as gen
+import provenance
 
 
 # --- sources.py : listes classées -------------------------------------------------
@@ -143,6 +144,42 @@ def test_registrable_multi_level_suffixes():
     assert gen._registrable("deep.sub.exemple.com") == "exemple.com"
     # Adresse IPv4 littérale : son propre « domaine », pas « 1.1 ».
     assert gen._registrable("192.168.1.1") == "192.168.1.1"
+
+
+# --- provenance.py : corrélation (résolution DNS parallèle) ------------------------
+
+def test_correlate_resolves_all_apexes_in_parallel(monkeypatch):
+    # La résolution DNS est parallélisée : on vérifie que TOUS les apex sont
+    # résolus (aucun oublié par la concurrence) et que deux apex partageant une
+    # IP sont regroupés dans un même cluster, sans toucher le réseau.
+    import socket as _socket
+    ip_table = {"a.com": "203.0.113.9", "b.net": "203.0.113.9", "c.org": "198.51.100.4"}
+    seen = []
+
+    def fake_gethostbyname(host):
+        seen.append(host)
+        return ip_table[host]
+
+    monkeypatch.setattr(_socket, "gethostbyname", fake_gethostbyname)
+    hosts = ["a.com", "b.net", "c.org"]
+    clusters = provenance.correlate(hosts, registrable=gen._registrable,
+                                    resolve=True, use_asn=False)
+    assert sorted(seen) == ["a.com", "b.net", "c.org"]  # tous résolus
+    # a.com et b.net (même IP) doivent finir ensemble.
+    groups = [set(c["domaines"]) for c in clusters]
+    assert any({"a.com", "b.net"} <= g for g in groups)
+
+
+def test_correlate_no_resolve_skips_dns(monkeypatch):
+    import socket as _socket
+
+    def boom(host):  # ne doit jamais être appelé quand resolve=False
+        raise AssertionError("DNS appelé alors que resolve=False")
+
+    monkeypatch.setattr(_socket, "gethostbyname", boom)
+    clusters = provenance.correlate(["a.com", "b.net"], registrable=gen._registrable,
+                                    resolve=False, use_asn=False)
+    assert isinstance(clusters, list)
 
 
 # --- ranking.py : score d'exposition -----------------------------------------------

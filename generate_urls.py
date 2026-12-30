@@ -1144,37 +1144,62 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
     if g("common_crawl") or g("wayback") or g("crt_sh"):
         domains = ([g("cc_domain")] if g("cc_domain")
                    else _domains_from_urls(urls))
-        crt_seen = set()
+        want_cc, want_wb, want_crt = g("common_crawl"), g("wayback"), g("crt_sh")
+        # crt.sh est dédupliqué par apex (registrable). On fige AVANT le lancement
+        # quels domaines le portent, pour un résultat identique au mode série.
+        crt_seen: Set[str] = set()
+        crt_base: Dict[str, Any] = {}
         for domain in domains:
-            # crt.sh / Wayback / Common Crawl sont souvent lents (plusieurs
-            # dizaines de secondes par domaine) : on nomme la source + le
-            # domaine en cours avant chaque appel.
-            if g("common_crawl"):
+            base = _registrable(domain) if want_crt else None
+            if base and base not in crt_seen:
+                crt_seen.add(base)
+                crt_base[domain] = base
+            else:
+                crt_base[domain] = None
+
+        # crt.sh / Wayback / Common Crawl sont lents (plusieurs dizaines de
+        # secondes par domaine) mais indépendants et 100 % passifs (lecture
+        # d'index publics). On les parallélise PAR DOMAINE via un pool BORNÉ
+        # (politesse envers ces services publics ; réglable via archive_workers,
+        # déf. 5). Les fetchers échouent silencieusement (listes vides), donc la
+        # concurrence ne change pas la sémantique. La fusion (ajout + provenance)
+        # reste sur le thread principal, dans l'ordre des domaines -> résultat
+        # identique au mode série.
+        def _archive_one(domain: str) -> Dict[str, Any]:
+            cc = (discovery.fetch_common_crawl_urls(
+                      domain, date=g("cc_date") or "latest", user_agent=ua)
+                  if want_cc else None)
+            wb = (discovery.fetch_wayback_records(domain, user_agent=ua)
+                  if want_wb else None)
+            crt = (discovery.fetch_crtsh(crt_base[domain], user_agent=ua)
+                   if crt_base.get(domain) else None)
+            return {"cc": cc, "wb": wb, "crt": crt}
+
+        workers = max(1, min(len(domains), int(g("archive_workers") or 5)))
+        note("archives", len(discovered))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as _ex:
+            archive_results = list(_ex.map(_archive_one, domains))
+        for res in archive_results:
+            if res["cc"] is not None:
                 note("common_crawl", len(discovered))
-                add(discovery.fetch_common_crawl_urls(
-                    domain, date=g("cc_date") or "latest", user_agent=ua),
-                    "commoncrawl")
-            if g("wayback"):
+                add(res["cc"], "commoncrawl")
+            if res["wb"] is not None:
                 note("wayback", len(discovered))
-                # Variante AVEC dates : « première vue » ET « dernière vue »
-                # (fraîcheur) de chaque URL d'archive.
-                records = discovery.fetch_wayback_records(domain, user_agent=ua)
-                wb_urls = [u for u, _, _ in records]
-                discovered.extend(wb_urls)
+                # Variante AVEC dates : « première vue » ET « dernière vue ».
+                records = res["wb"]
+                discovered.extend(u for u, _, _ in records)
                 if prov_map is not None:
                     for u, first_ts, last_ts in records:
                         provenance.tag(prov_map, u, "wayback",
                                        first_seen=first_ts or None,
                                        last_seen=last_ts or None)
-            if g("crt_sh"):
-                base = _registrable(domain)
-                if base and base not in crt_seen:
-                    crt_seen.add(base)
-                    note("crtsh", len(discovered))
-                    crt_hosts, crt_groups = discovery.fetch_crtsh(base, user_agent=ua)
-                    add(crt_hosts, "crtsh")
-                    if cert_links_out is not None:
-                        cert_links_out.extend(crt_groups)
+            if res["crt"] is not None:
+                note("crtsh", len(discovered))
+                crt_hosts, crt_groups = res["crt"]
+                add(crt_hosts, "crtsh")
+                if cert_links_out is not None:
+                    cert_links_out.extend(crt_groups)
         note("archives", len(discovered))
 
     variations = generate_all_variations(

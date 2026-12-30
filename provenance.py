@@ -269,18 +269,30 @@ def correlate(
     if not apexes:
         return []
 
-    # Résolution DNS (IP par apex).
+    # Résolution DNS (IP par apex) EN PARALLÈLE : chaque gethostbyname est une
+    # I/O réseau indépendante ; les enchaîner en série coûtait jusqu'à
+    # max_resolve × dns_timeout (ex. 200 × 2 s = ~6-7 min bloquées). Un pool
+    # borné les résout d'un coup. Reste 100 % passif (DNS public). L'ordre de
+    # résolution n'influe pas sur les clusters (ip_of est une simple table).
     ip_of: Dict[str, Optional[str]] = {}
     if resolve:
         import socket
+        from concurrent.futures import ThreadPoolExecutor
+        todo = apexes[:max_resolve]
         old = socket.getdefaulttimeout()
         socket.setdefaulttimeout(dns_timeout)
+
+        def _resolve_one(apex: str):
+            try:
+                return apex, socket.gethostbyname(apex)
+            except Exception:
+                return apex, None
+
         try:
-            for apex in apexes[:max_resolve]:
-                try:
-                    ip_of[apex] = socket.gethostbyname(apex)
-                except Exception:
-                    ip_of[apex] = None
+            if todo:
+                with ThreadPoolExecutor(max_workers=min(len(todo), 32)) as ex:
+                    for apex, ip in ex.map(_resolve_one, todo):
+                        ip_of[apex] = ip
         finally:
             socket.setdefaulttimeout(old)
 

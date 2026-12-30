@@ -1477,10 +1477,22 @@ def _settings_from_args(args) -> Dict[str, Any]:
         args.common_crawl = args.wayback = args.crt_sh = True
         args.paths = args.smtp = args.extensions = args.api_key = True
         args.validate = args.rank_sites = True
+        # Scan actif ciblé activé d'office : reste strictement cadré sur le
+        # périmètre (apex déclarés pour le DNS, URL en périmètre pour les params).
+        args.dns_brute = args.param_fuzz = True
+        _wl = Path(__file__).resolve().parent / "wordlists"
         if not args.wordlist:
-            _mw = Path(__file__).resolve().parent / "wordlists" / "paths-medium.txt"
+            _mw = _wl / "paths-medium.txt"
             if _mw.exists():
                 args.wordlist = str(_mw)
+        if not args.dns_brute_wordlist:
+            _sub = _wl / "subdomains.txt"
+            if _sub.exists():
+                args.dns_brute_wordlist = str(_sub)
+        if not args.param_fuzz_wordlist:
+            _par = _wl / "params.txt"
+            if _par.exists():
+                args.param_fuzz_wordlist = str(_par)
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,
@@ -1508,8 +1520,8 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "calibrate": not args.no_calibrate,
         "async_mode": args.async_mode, "async_concurrency": args.async_concurrency,
         "rank": args.rank_sites,
-        # Scan actif ciblé (opt-in explicite ; JAMAIS activé par --auto). Cadré
-        # sur le périmètre : apex déclarés pour le DNS, URL en périmètre pour les params.
+        # Scan actif ciblé (activé d'office par --auto / profil Complet). Toujours
+        # cadré sur le périmètre : apex déclarés pour le DNS, URL en périmètre pour les params.
         "dns_brute": args.dns_brute,
         "dns_brute_wordlist": args.dns_brute_wordlist,
         "dns_brute_workers": args.dns_brute_workers,

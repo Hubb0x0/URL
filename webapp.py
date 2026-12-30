@@ -110,6 +110,18 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
                             r.get("reliability", ""), r.get("first_seen", "") or "",
                             r.get("last_seen", "") or "", r.get("scope", ""),
                             "; ".join(r.get("sources", []) or [])])
+        # scores.txt : UNIQUEMENT les URL (une par ligne) des sites qui ont un
+        # score > 0 (expositions constatées). Les URL des sites à score 0 sont
+        # exclues. Triées par score de site décroissant, puis par URL — pour
+        # filtrer vite sur ce qui compte.
+        _site_score = {s.get("domain"): s.get("score", 0) for s in sites}
+        _scored_urls = [r["url"] for r in rows
+                        if _site_score.get(urlparse(r["url"]).netloc or r["url"], 0)]
+        _scored_urls.sort(
+            key=lambda u: (-_site_score.get(urlparse(u).netloc or u, 0), u))
+        (d / "scores.txt").write_text(
+            "\n".join(_scored_urls) + ("\n" if _scored_urls else ""),
+            encoding="utf-8")
         with (d / "sites.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
             w.writerow(["domaine", "score", "vivants", "total", "indices"])
@@ -460,8 +472,8 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
         # le disque : le navigateur ne reçoit plus jamais les dizaines de
         # milliers de lignes d'un bloc. `name` est restreint à une liste
         # blanche, donc aucune traversée de chemin n'est possible.
-        allowed = {"urls.txt", "urls.csv", "sites.csv", "correlation.csv",
-                   "clearkey-feed.txt", "diff.json", "scan.json"}
+        allowed = {"urls.txt", "urls.csv", "scores.txt", "sites.csv",
+                   "correlation.csv", "clearkey-feed.txt", "diff.json", "scan.json"}
         if name not in allowed:
             return jsonify(error="fichier inconnu"), 404
         with _LOCK:
@@ -559,8 +571,8 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 
     <h2>Profil</h2>
     <label class="chk"><input type="radio" name="profil" value="rapide" onchange="applyProfile(this.value)"> <b>Rapide</b> — chemins + test de vivacité (rapide, discret)</label>
-    <label class="chk"><input type="radio" name="profil" value="complet" checked onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium)</label>
-    <p class="hint">Le profil coche tout pour toi. « Complet » est plus long et plus bruyant sur les cibles. Les options ci-dessous ne servent qu'à ajuster finement.</p>
+    <label class="chk"><input type="radio" name="profil" value="complet" checked onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium, brute DNS + fuzzing params)</label>
+    <p class="hint">Le profil coche tout pour toi, y compris le scan actif (brute DNS + fuzzing de params), toujours cadré sur le périmètre déclaré. « Complet » est plus long et plus bruyant sur les cibles. Les options ci-dessous ne servent qu'à ajuster finement.</p>
 
     <details class="adv" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
     <summary style="cursor:pointer;color:var(--acc);font-weight:600">⚙ Options avancées (facultatif)</summary>
@@ -686,7 +698,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <div id="urlsBox" style="display:none">
       <div class="sec"><h3>Inventaire des URL</h3>
         <div class="exp"><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
-        <a onclick="dl('urls','json')">JSON</a></div></div>
+        <a onclick="dl('urls','json')">JSON</a><a onclick="dl('scores','csv')" title="URL des sites qui ont un score (> 0), triées par score">Scores</a></div></div>
       <p class="hint" id="urlsNote" style="margin:4px 0 8px;display:none"></p>
       <input class="filter" type="text" id="flt" placeholder="filtrer…" oninput="renderUrls()">
       <table id="urlsTbl"><thead><tr>
@@ -731,10 +743,14 @@ function applyProfile(p){
   // Un profil pré-coche les options avancées : le novice n'a rien à toucher.
   const full = (p==='complet');
   ['katana','crawl','common_crawl','wayback','discover','extract_js','crt_sh',
-   'smtp','extensions','api_key'].forEach(i=>setChk(i,full));
+   'smtp','extensions','api_key',
+   'dns_brute','param_fuzz'].forEach(i=>setChk(i,full));
   setChk('paths',true); setChk('validate',true);
   setChk('async_mode',true);  // validation async ON dans Rapide ET Complet
   document.getElementById('wordlist').value = full ? 'wordlists/paths-medium.txt' : '';
+  // Scan actif ciblé : activé d'office en Complet (reste cadré sur le périmètre).
+  document.getElementById('dns_brute_wordlist').value = full ? 'wordlists/subdomains.txt' : '';
+  document.getElementById('param_fuzz_wordlist').value = full ? 'wordlists/params.txt' : '';
   document.getElementById('depth').value = 1;  // pas de pagination /page/N par défaut
 }
 window.addEventListener('DOMContentLoaded',()=>{applyProfile('complet');showView('gen');});
@@ -934,6 +950,19 @@ function dl(which,fmt){
       [c.lien,c.preuve,'"'+(c.domaines||[]).join('; ')+'"',c.nb_hotes,'"'+(c.asn||'')+'"','"'+(c.ips||[]).join('; ')+'"'].join(',')).join('\n');}
   else if(which==='diff'){name='diff.json';txt=JSON.stringify(DATA.evolution||{},null,2);}
   else if(which==='feed'){name='clearkey-feed.txt';txt=(DATA.feed||[]).join('\n');}
+  else if(which==='scores'){
+    // UNIQUEMENT les URL des sites qui ont un score > 0, une par ligne. Depuis
+    // le disque si possible (scan complet), sinon reconstruit depuis l'aperçu.
+    if(DATA.job){
+      const a=document.createElement('a');a.href='/download/'+encodeURIComponent(DATA.job)+'/scores.txt';
+      a.download='scores.txt';document.body.appendChild(a);a.click();a.remove();return;
+    }
+    name='scores.txt';
+    const sc={}; (DATA.sites||[]).forEach(s=>{sc[s.domain]=s.score||0;});
+    const host=u=>{try{return new URL(u).host;}catch(e){return u;}};
+    const urls=(DATA.rows||[]).map(x=>x.url).filter(u=>sc[host(u)]>0)
+      .sort((a,b)=>(sc[host(b)]-sc[host(a)])||(a<b?-1:a>b?1:0));
+    txt=urls.join('\n');}
   else{
     // Export complet des URL : téléchargé depuis les fichiers du scan (disque)
     // via /download, pour ne pas reconstruire des dizaines de milliers de

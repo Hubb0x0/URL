@@ -120,8 +120,11 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
             def _live(r):
                 return r.get("real_hit") if _use_rh else r.get("valid")
 
+            # En HQ : critère strict « exposition forte » (que de la qualité).
+            # Hors HQ : critère large is_risk (scores-hq.txt reste un bonus).
+            _risky = _ck.is_high_value if hq else _ck.is_risk
             _hq = [r["url"] for r in rows
-                   if _live(r) and _ck.is_risk(r["url"])
+                   if _live(r) and _risky(r["url"])
                    and (hq or _host_score(r["url"]))]
             _hq = sorted(set(_hq),
                          key=lambda u: (-_ck.risk_rank(u), -_host_score(u), u))
@@ -450,22 +453,18 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "hq": bool(data.get("hq")),
     }
     if s["hq"]:
-        # Mode TRÈS HAUTE QUALITÉ, rapide : on ne cherche QUE des chemins
-        # sensibles vivants. Énumération d'hôtes (DNS brute + crt.sh) + wordlist
-        # sécurité + endpoints JS ; robots gardé mais sitemap coupé ; Wayback /
-        # Common Crawl / crawl / katana / param-fuzz coupés. Le pipeline ne
-        # validera que les URL « à risque » (rapide) et ne sortira que
-        # scores-hq.txt. Les wordlists prennent leurs défauts si non fournies.
-        s.update({
-            "discover": True, "extract_js": True,
-            "katana": False, "crawl": False,
-            "common_crawl": False, "wayback": False,
-            "crt_sh": True, "dns_brute": True, "param_fuzz": False,
-            "paths": True, "smtp": True, "extensions": True, "api_key": True,
-            "extended": True,
-            "validate": True, "rank": True,
-            "sitemap_max": -1,  # robots oui, contenu du sitemap non
-        })
+        # Mode TRÈS HAUTE QUALITÉ, rapide. Le drapeau hq pilote le COMPORTEMENT
+        # (ne valider que les expositions FORTES, liveness real_hit, sortie
+        # scores-hq.txt uniquement). Les SOURCES restent celles cochées dans les
+        # options avancées : le profil HQ les pré-règle côté UI (énum hôtes +
+        # wordlist sécurité + JS ; sitemap/archives/crawl/param-fuzz off), mais
+        # « tout ce qu'on retire reste réactivable en avancé » — on ne force donc
+        # PAS les sources ici. On assure juste la validation + des wordlists par
+        # défaut + le sitemap coupé tant qu'il n'est pas réglé autrement.
+        s["validate"] = True
+        s["rank"] = True
+        if s.get("sitemap_max") in (None, 5000):
+            s["sitemap_max"] = -1
         _wl = Path(__file__).resolve().parent / "wordlists"
         if not s.get("wordlist"):
             _mw = _wl / "paths-medium.txt"
@@ -558,7 +557,7 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
         # le disque : le navigateur ne reçoit plus jamais les dizaines de
         # milliers de lignes d'un bloc. `name` est restreint à une liste
         # blanche, donc aucune traversée de chemin n'est possible.
-        allowed = {"urls.txt", "urls.csv", "scores.txt", "sites.csv",
+        allowed = {"urls.txt", "urls.csv", "scores.txt", "scores-hq.txt", "sites.csv",
                    "correlation.csv", "clearkey-feed.txt", "diff.json", "scan.json"}
         if name not in allowed:
             return jsonify(error="fichier inconnu"), 404
@@ -663,7 +662,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <label class="chk"><input type="radio" name="profil" value="hq" checked onchange="applyProfile(this.value)"> <b>HQ</b> — très haute qualité, rapide : ne cherche QUE les expositions vivantes (.env/.git/.ssh/actuator/config…). Sortie : <code>scores-hq.txt</code> uniquement</label>
     <label class="chk"><input type="radio" name="profil" value="rapide" onchange="applyProfile(this.value)"> <b>Rapide</b> — chemins + test de vivacité (rapide, discret)</label>
     <label class="chk"><input type="radio" name="profil" value="complet" onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium, brute DNS + fuzzing params)</label>
-    <p class="hint"><b>HQ</b> est le mode recommandé : il énumère les sous-domaines (DNS brute + crt.sh), teste les chemins sensibles + les fichiers JS sur chaque hôte, et ne garde que ce qui est vivant. Rapide, un seul fichier en sortie. « Complet » collecte tout (plus long, beaucoup de bruit). Les options ci-dessous n'ajustent que les modes Rapide/Complet.</p>
+    <p class="hint"><b>HQ</b> est le mode recommandé : il énumère les sous-domaines (DNS brute + crt.sh), teste les chemins sensibles + les fichiers JS sur chaque hôte, et ne garde que ce qui est vivant. Rapide, un seul fichier en sortie (<code>scores-hq.txt</code>). « Complet » collecte tout (plus long, beaucoup de bruit). Rien n'est perdu : tout ce que HQ désactive (katana, crawl, Wayback, Common Crawl, fuzzing params, sitemap) reste dans les <b>options avancées</b> ci-dessous et peut être réactivé — même en HQ.</p>
     <input type="checkbox" id="hq" style="display:none">
     <input type="number" id="sitemap_max" style="display:none" value="5000">
 
@@ -796,7 +795,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 
     <div id="urlsBox" style="display:none">
       <div class="sec"><h3>Inventaire des URL</h3>
-        <div class="exp"><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
+        <div class="exp"><a onclick="dl('hq')" title="TRÈS HAUTE QUALITÉ : expositions fortes ET vivantes (.env/.git/.ssh/actuator/config…), triées par risque" style="font-weight:700;color:var(--acc);border-color:var(--acc)">★ scores-hq</a><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
         <a onclick="dl('urls','json')">JSON</a><a onclick="dl('scores','csv')" title="URL des sites qui ont un score (> 0), triées par score">Scores</a></div></div>
       <p class="hint" id="urlsNote" style="margin:4px 0 8px;display:none"></p>
       <input class="filter" type="text" id="flt" placeholder="filtrer…" oninput="renderUrls()">
@@ -1076,6 +1075,15 @@ function sortT(which,c){let st=which==='urls'?urlSort:siteSort;
 function esc(s){return (s||'').replace(/[&<>]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));}
 function dl(which,fmt){
   let name,txt;
+  if(which==='hq'){
+    // TRÈS HAUTE QUALITÉ : expositions fortes ET vivantes. Fichier écrit sur le
+    // disque par le scan ; on le sert directement (aucune reconstruction JS).
+    if(DATA.job){
+      const a=document.createElement('a');a.href='/download/'+encodeURIComponent(DATA.job)+'/scores-hq.txt';
+      a.download='scores-hq.txt';document.body.appendChild(a);a.click();a.remove();return;
+    }
+    alert("scores-hq.txt est généré sur le disque à la fin du scan.");return;
+  }
   if(which==='sites'){name='sites.csv';
     txt='domain,score,live,total,hits\n'+DATA.sites.map(x=>
       [x.domain,x.score,x.live,x.total,'"'+(x.hits||[]).join('; ')+'"'].join(',')).join('\n');}

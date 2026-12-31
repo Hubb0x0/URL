@@ -1506,12 +1506,14 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     if settings.get("validate") and urls:
         targets = sorted(in_scope) if scope_enforce else urls
         if settings.get("hq"):
-            # Mode HQ : on ne valide QUE les URL à signal de sécurité
-            # (risk_rank>0). Inutile de sonder des pages de contenu : elles ne
-            # finiront jamais dans scores-hq.txt. D'où la rapidité. On restreint
-            # aussi la liste globale à ce set focalisé, pour que tout l'aval
-            # (lignes, sites, scan.json) reste petit — « le reste, j'en veux pas ».
-            targets = [u for u in targets if clearkey_feed.is_risk(u)]
+            # Mode HQ : on ne valide QUE les expositions FORTES (is_high_value :
+            # fichier/dépôt/dump/clé/config/actuator/source map…), pas les simples
+            # mots de surface (/admin, /login, /debug, /metrics dans un chemin de
+            # contenu) ni les .js nus. Des pages banales ne finiront jamais dans
+            # scores-hq.txt : inutile de les sonder. D'où la rapidité ET la
+            # qualité. On restreint aussi la liste globale à ce set focalisé, pour
+            # que tout l'aval (lignes, sites, scan.json) reste petit.
+            targets = [u for u in targets if clearkey_feed.is_high_value(u)]
             urls = sorted(set(targets))
             in_scope = set(targets)
         total_t = len(targets)

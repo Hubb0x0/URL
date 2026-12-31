@@ -169,6 +169,35 @@ def is_risk(url: str) -> bool:
     return risk_rank(url) > 0
 
 
+# Jetons « faibles » : surface applicative (pages/endpoints de navigation) qui,
+# comme SOUS-CHAÎNE, matchent aussi des URL de CONTENU banales — p.ex. « /admin »
+# dans /reference/cast/admin, « /secrets » dans /blog/tag/secrets, « /debug »
+# dans /guides/debugging, « /metrics » dans https://metrics.exemple.com. Ce ne
+# sont PAS des fichiers exposés : exclus du critère « très haute qualité ».
+_WEAK_TOKENS = {
+    "/debug", "/admin", "/wp-admin", "/login", "/signin", "/auth", "/oauth",
+    "/sso", "/dashboard", "/console", "/secrets", "/credentials", "/api",
+    "/metrics", "/graphql", "/graphiql", "/v1/", "/v2/", "/rest/",
+    "/.well-known/", "robots.txt", "sitemap", "/wp-json",
+}
+
+
+def is_high_value(url: str) -> bool:
+    """TRÈS HAUTE QUALITÉ : l'URL désigne une EXPOSITION FORTE (fichier sensible,
+    dépôt VCS, dump, clé, config, actuator, source map…), pas seulement un mot de
+    surface présent dans un chemin de contenu. On exige au moins un indicateur
+    NON faible ; les .js nus (bruit : tout site en a) ne comptent pas, mais les
+    source maps .js.map (indicateur fort) oui."""
+    lo = url.lower()
+    for sub, _w in _INDICATORS:
+        if sub not in _WEAK_TOKENS and sub in lo:
+            return True
+    for sub, _w in EXTRA_RISK:
+        if sub not in _WEAK_TOKENS and sub in lo:
+            return True
+    return False
+
+
 def _templatize_segment(seg: str) -> str:
     """Remplace un segment variable par '*' (id, hash, uuid, slug produit long)."""
     if not seg:

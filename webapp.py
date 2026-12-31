@@ -139,6 +139,23 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
         (d / "scores.txt").write_text(
             "\n".join(_scored_urls) + ("\n" if _scored_urls else ""),
             encoding="utf-8")
+        # scores-hq.txt : TRÈS HAUTE QUALITÉ. Une URL n'y entre que si elle est
+        # À LA FOIS (1) pertinente sécurité — risk_rank>0 : .env / .git / .ssh /
+        # config / actuator / admin / api / endpoints JS… — ET (2) confirmée
+        # VIVANTE (valid), sur un site scoré. C'est le vrai signal exploitable :
+        # sur un gros scan, quelques dizaines d'URL au lieu de millions. Tout le
+        # reste est soit du 404 (chemins devinés qui n'existent pas), soit des
+        # pages de contenu sans intérêt sécurité. Tri : risque décroissant.
+        try:
+            import clearkey_feed as _ck
+            _hq = [r["url"] for r in rows
+                   if r.get("valid") and _host_score(r["url"]) and _ck.is_risk(r["url"])]
+            _hq = sorted(set(_hq),
+                         key=lambda u: (-_ck.risk_rank(u), -_host_score(u), u))
+            (d / "scores-hq.txt").write_text(
+                "\n".join(_hq) + ("\n" if _hq else ""), encoding="utf-8")
+        except Exception:
+            pass
         with (d / "sites.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
             w.writerow(["domaine", "score", "vivants", "total", "indices"])

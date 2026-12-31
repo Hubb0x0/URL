@@ -90,8 +90,15 @@ def fetch_sitemap_urls(
     timeout: int = 5,
     user_agent: str = DEFAULT_USER_AGENT,
     _depth: int = 0,
+    max_urls: int = 5000,
 ) -> List[str]:
-    """Récupère les <loc> d'un sitemap (suit les index de sitemap, profondeur ≤ 3)."""
+    """Récupère les <loc> d'un sitemap (suit les index de sitemap, profondeur ≤ 3).
+
+    ``max_urls`` borne le nombre d'URL rapportées (0 = illimité). On s'arrête
+    DÈS que le plafond est atteint, SANS télécharger les sitemaps enfants
+    restants : un seul site (doorway / ferme à contenu) dont le sitemap liste
+    des millions de pages ne doit pas inonder le scan — les autres sources
+    (Wayback, Common Crawl, crt.sh) sont déjà plafonnées à 5000."""
     if _depth > 3:
         return []
     urls: List[str] = []
@@ -106,14 +113,18 @@ def fetch_sitemap_urls(
             if not loc:
                 continue
             if is_index:
+                remaining = (max_urls - len(urls)) if max_urls else 0
                 urls.extend(
-                    fetch_sitemap_urls(loc, timeout, user_agent, _depth + 1)
+                    fetch_sitemap_urls(loc, timeout, user_agent, _depth + 1,
+                                       max_urls=remaining)
                 )
             else:
                 urls.append(loc)
+            if max_urls and len(urls) >= max_urls:
+                return urls[:max_urls]
     except requests.exceptions.RequestException:
         pass
-    return urls
+    return urls[:max_urls] if max_urls else urls
 
 
 def _wayback_cdx(

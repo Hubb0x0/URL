@@ -373,6 +373,9 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         # Crawl léger si l'utilisateur coche « crawl » manuellement (décoché en
         # Complet) : clearkey refait le crawl profond en aval, inutile de doubler.
         "crawl_depth": 1, "max_pages": 25,
+        # Plafond d'URL de sitemap par hôte (anti-doorway) ; aligné sur les
+        # autres sources passives (5000). Réglable, 0 = illimité.
+        "sitemap_max": int(data.get("sitemap_max") or 5000),
         "common_crawl": bool(data.get("common_crawl")),
         "wayback": bool(data.get("wayback")),
         "cc_domain": (data.get("cc_domain") or "").strip() or None,

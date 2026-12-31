@@ -468,6 +468,14 @@ Examples:
         help="Max pages to fetch while crawling (default: 100)",
     )
     parser.add_argument(
+        "--sitemap-max",
+        dest="sitemap_max",
+        type=int,
+        default=5000,
+        help="Plafond d'URL de sitemap PAR HÔTE (0 = illimité ; défaut 5000, "
+             "aligné sur Wayback/Common Crawl). Évite qu'un site doorway inonde le scan.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Skip URLs already present in the existing output file (.txt/.ndjson)",
@@ -1258,6 +1266,11 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
         # pas la sémantique.
         want_disc, want_js, want_crawl = g("discover"), g("extract_js"), g("crawl")
         crawl_depth, max_pages = g("crawl_depth") or 2, g("max_pages") or 100
+        # Plafond d'URL de sitemap PAR HÔTE (0 = illimité). Évite qu'un site
+        # doorway dont le sitemap liste des millions de pages n'inonde le scan.
+        # Défaut aligné sur Wayback/Common Crawl/crt.sh (5000).
+        sm_cap = g("sitemap_max")
+        sm_cap = 5000 if sm_cap is None else int(sm_cap)
 
         def _discover_one(base: str) -> Dict[str, Any]:
             res: Dict[str, Any] = {"robots": [], "sitemap": [], "js": [], "crawl": []}
@@ -1265,11 +1278,15 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
                 res["robots"] = paths
                 sm_urls: List[str] = []
-                for sm in sitemaps:
-                    sm_urls.extend(discovery.fetch_sitemap_urls(sm, user_agent=ua))
-                sm_urls.extend(discovery.fetch_sitemap_urls(
-                    base.rstrip("/") + "/sitemap.xml", user_agent=ua))
-                res["sitemap"] = sm_urls
+                # Budget partagé entre les sitemaps d'une même seed : on arrête
+                # d'aller chercher dès que le plafond du hôte est atteint.
+                for sm in list(sitemaps) + [base.rstrip("/") + "/sitemap.xml"]:
+                    if sm_cap and len(sm_urls) >= sm_cap:
+                        break
+                    remaining = (sm_cap - len(sm_urls)) if sm_cap else 0
+                    sm_urls.extend(discovery.fetch_sitemap_urls(
+                        sm, user_agent=ua, max_urls=remaining))
+                res["sitemap"] = sm_urls[:sm_cap] if sm_cap else sm_urls
             if want_js:
                 res["js"] = discovery.extract_js_endpoints(base, user_agent=ua)
             if want_crawl:
@@ -1597,6 +1614,7 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "katana_depth": args.katana_depth,
         "discover": args.discover, "extract_js": args.extract_js,
         "crawl": args.crawl, "crawl_depth": args.crawl_depth, "max_pages": args.max_pages,
+        "sitemap_max": getattr(args, "sitemap_max", 5000),
         "common_crawl": args.common_crawl, "wayback": args.wayback,
         "cc_domain": args.cc_domain, "cc_date": args.cc_date,
         "paths": args.paths, "keys": args.keys, "patterns": args.patterns,

@@ -671,8 +671,14 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 <div class="wrap" id="view-gen">
   <div class="panel">
     <h2>Seeds</h2>
-    <textarea id="seeds" placeholder="https://exemple.com&#10;https://api.exemple.com"></textarea>
-    <p class="hint">Une URL par ligne. C'est la seule chose à remplir.</p>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+      <button type="button" style="width:auto;margin:0;padding:8px 12px" onclick="document.getElementById('seedfile').click()">📂 Charger un fichier</button>
+      <input type="file" id="seedfile" accept=".txt,.csv,.list,text/plain,text/csv" multiple style="display:none" onchange="loadSeedsFile(this)">
+      <button type="button" style="width:auto;margin:0;padding:8px 12px;background:#1b2740;color:var(--fg)" onclick="document.getElementById('seeds').value='';seedCount()">Vider</button>
+      <span class="hint" id="seedcount" style="margin:0"></span>
+    </div>
+    <textarea id="seeds" placeholder="https://exemple.com&#10;https://api.exemple.com" oninput="seedCount()"></textarea>
+    <p class="hint">Une URL par ligne — ou charge un fichier (.txt / .csv, un par ligne). C'est la seule chose à remplir.</p>
 
     <h2>Profil</h2>
     <label class="chk"><input type="radio" name="profil" value="hq" checked onchange="applyProfile(this.value)"> <b>HQ</b> — très haute qualité, rapide : ne cherche QUE les expositions vivantes (.env/.git/.ssh/actuator/config…). Sortie : <code>scores-hq.txt</code> uniquement</label>
@@ -851,6 +857,41 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 </div>
 <script>
 let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{},feed:[],feed_stats:{},job:'',rows_total:0,rows_truncated:false}, urlSort={c:5,d:-1}, siteSort={c:1,d:-1};
+function seedCount(){
+  const t=document.getElementById('seeds').value;
+  const n=t.split(/\r?\n/).filter(x=>x.trim()).length;
+  document.getElementById('seedcount').textContent = n? (n+' URL'+(n>1?'s':'')) : '';
+}
+// Charge un ou plusieurs fichiers (.txt/.csv) côté navigateur et remplit le
+// textarea des seeds. Extrait une URL/domaine par ligne ; pour un CSV, prend la
+// 1re colonne de chaque ligne. Fusionne avec l'existant en dédoublonnant.
+function loadSeedsFile(input){
+  const files=[...input.files]; if(!files.length) return;
+  let done=0; const chunks=[];
+  files.forEach(f=>{
+    const r=new FileReader();
+    r.onload=()=>{
+      chunks.push(String(r.result||''));
+      if(++done===files.length){
+        const lines=[];
+        chunks.join('\n').split(/\r?\n/).forEach(line=>{
+          let v=(line.split(',')[0]||'').trim();     // CSV -> 1re colonne
+          v=v.replace(/^["']|["']$/g,'').trim();       // guillemets
+          if(v && !/^#/.test(v)) lines.push(v);        // ignore les commentaires
+        });
+        const cur=document.getElementById('seeds').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+        const seen=new Set(), out=[];
+        [...cur,...lines].forEach(u=>{const k=u.toLowerCase(); if(!seen.has(k)){seen.add(k);out.push(u);}});
+        document.getElementById('seeds').value=out.join('\n');
+        seedCount();
+        setStatus('✓ '+lines.length+' ligne(s) chargée(s) depuis '+files.length+' fichier(s) — '+out.length+' URL(s) au total.');
+      }
+    };
+    r.onerror=()=>setStatus('⚠ Lecture du fichier impossible.');
+    r.readAsText(f);
+  });
+  input.value='';  // permet de recharger le même fichier
+}
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){

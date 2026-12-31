@@ -116,6 +116,7 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
         try:
             import clearkey_feed as _ck
             _use_rh = any(("real_hit" in r) for r in rows)
+            _confirmed = {r["url"]: r.get("confirmed") for r in rows}
 
             def _live(r):
                 return r.get("real_hit") if _use_rh else r.get("valid")
@@ -130,6 +131,15 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
                          key=lambda u: (-_ck.risk_rank(u), -_host_score(u), u))
             (d / "scores-hq.txt").write_text(
                 "\n".join(_hq) + ("\n" if _hq else ""), encoding="utf-8")
+            # scores-uhq.txt : ULTRA HAUTE QUALITÉ. Sous-ensemble de HQ dont le
+            # CONTENU a été vérifié (confirmed) : l'exposition est certaine, pas
+            # seulement « chemin sensible + vivant ». C'est la liste à exploiter
+            # en priorité. (Écrit seulement s'il y a eu une passe de vérif.)
+            _uhq = [u for u in _hq
+                    if _confirmed.get(u) is True]
+            if any(("confirmed" in r) for r in rows):
+                (d / "scores-uhq.txt").write_text(
+                    "\n".join(_uhq) + ("\n" if _uhq else ""), encoding="utf-8")
         except Exception:
             pass
 
@@ -265,6 +275,10 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                 # real_hit : « vrai hit » calibré soft-404 (la réponse DIFFÈRE du
                 # 404 mou de l'hôte). Signal fiable anti catch-all pour le HQ.
                 "real_hit": r.get("real_hit", None),
+                # UHQ : le CONTENU a été vérifié et porte la signature du type
+                # (exposition confirmée), avec le type détecté.
+                "confirmed": r.get("confirmed", None),
+                "exposure_kind": r.get("exposure_kind", ""),
                 "final_url": r.get("final_url") if r.get("redirected") else "",
                 # Provenance / exhaustivité / fiabilité.
                 "state": meta["state"],              # live / known / dead
@@ -463,6 +477,7 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         # défaut + le sitemap coupé tant qu'il n'est pas réglé autrement.
         s["validate"] = True
         s["rank"] = True
+        s["uhq"] = bool(data.get("uhq", True))  # vérif de contenu ON par défaut
         if s.get("sitemap_max") in (None, 5000):
             s["sitemap_max"] = -1
         _wl = Path(__file__).resolve().parent / "wordlists"
@@ -557,7 +572,8 @@ def create_app(host: str = "127.0.0.1", port: int = 8711):
         # le disque : le navigateur ne reçoit plus jamais les dizaines de
         # milliers de lignes d'un bloc. `name` est restreint à une liste
         # blanche, donc aucune traversée de chemin n'est possible.
-        allowed = {"urls.txt", "urls.csv", "scores.txt", "scores-hq.txt", "sites.csv",
+        allowed = {"urls.txt", "urls.csv", "scores.txt", "scores-hq.txt",
+                   "scores-uhq.txt", "sites.csv",
                    "correlation.csv", "clearkey-feed.txt", "diff.json", "scan.json"}
         if name not in allowed:
             return jsonify(error="fichier inconnu"), 404
@@ -795,7 +811,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
 
     <div id="urlsBox" style="display:none">
       <div class="sec"><h3>Inventaire des URL</h3>
-        <div class="exp"><a onclick="dl('hq')" title="TRÈS HAUTE QUALITÉ : expositions fortes ET vivantes (.env/.git/.ssh/actuator/config…), triées par risque" style="font-weight:700;color:var(--acc);border-color:var(--acc)">★ scores-hq</a><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
+        <div class="exp"><a onclick="dl('uhq')" title="ULTRA HAUTE QUALITÉ : expositions dont le CONTENU est vérifié (certaines), triées par risque" style="font-weight:800;color:#fff;background:var(--acc);border-color:var(--acc)">★★ scores-uhq</a><a onclick="dl('hq')" title="TRÈS HAUTE QUALITÉ : expositions fortes ET vivantes (.env/.git/.ssh/actuator/config…), triées par risque" style="font-weight:700;color:var(--acc);border-color:var(--acc)">★ scores-hq</a><a onclick="dl('urls','txt')">TXT</a><a onclick="dl('urls','csv')">CSV</a>
         <a onclick="dl('urls','json')">JSON</a><a onclick="dl('scores','csv')" title="URL des sites qui ont un score (> 0), triées par score">Scores</a></div></div>
       <p class="hint" id="urlsNote" style="margin:4px 0 8px;display:none"></p>
       <input class="filter" type="text" id="flt" placeholder="filtrer…" oninput="renderUrls()">
@@ -1075,14 +1091,16 @@ function sortT(which,c){let st=which==='urls'?urlSort:siteSort;
 function esc(s){return (s||'').replace(/[&<>]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));}
 function dl(which,fmt){
   let name,txt;
-  if(which==='hq'){
-    // TRÈS HAUTE QUALITÉ : expositions fortes ET vivantes. Fichier écrit sur le
-    // disque par le scan ; on le sert directement (aucune reconstruction JS).
+  if(which==='hq'||which==='uhq'){
+    // hq  : expositions fortes ET vivantes.
+    // uhq : sous-ensemble dont le CONTENU est vérifié (exposition confirmée).
+    // Fichiers écrits sur le disque par le scan ; servis directement.
+    const f=(which==='uhq')?'scores-uhq.txt':'scores-hq.txt';
     if(DATA.job){
-      const a=document.createElement('a');a.href='/download/'+encodeURIComponent(DATA.job)+'/scores-hq.txt';
-      a.download='scores-hq.txt';document.body.appendChild(a);a.click();a.remove();return;
+      const a=document.createElement('a');a.href='/download/'+encodeURIComponent(DATA.job)+'/'+f;
+      a.download=f;document.body.appendChild(a);a.click();a.remove();return;
     }
-    alert("scores-hq.txt est généré sur le disque à la fin du scan.");return;
+    alert(f+" est généré sur le disque à la fin du scan.");return;
   }
   if(which==='sites'){name='sites.csv';
     txt='domain,score,live,total,hits\n'+DATA.sites.map(x=>

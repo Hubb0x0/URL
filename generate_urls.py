@@ -25,6 +25,7 @@ import ranking
 import sources
 import provenance
 import clearkey_feed
+import verify
 
 # Default configuration values
 DEFAULT_PATHS = [
@@ -484,6 +485,16 @@ Examples:
              "actuator/config/backups…) + les endpoints JS sur chaque hôte, et ne "
              "garde que ceux qui sont VIVANTS (real_hit). Coupe sitemap, Wayback, "
              "Common Crawl, crawl et param-fuzz. Sortie : scores-hq.txt seulement.",
+    )
+    parser.add_argument(
+        "--no-uhq",
+        dest="uhq",
+        action="store_false",
+        default=True,
+        help="Mode HQ : désactiver la vérification de contenu (UHQ). Par défaut, "
+             "HQ vérifie que chaque exposition CONTIENT bien la signature attendue "
+             "(.env=clé=valeur, .git/config=[core]…) et ne garde que les confirmées "
+             "dans scores-uhq.txt.",
     )
     parser.add_argument(
         "--resume",
@@ -1090,7 +1101,7 @@ _STAGE_PCT = {
     "archives": 24, "common_crawl": 26, "wayback": 30, "crtsh": 34,
     "dns_brute": 40, "dns_brute_done": 46,
     "param_fuzz": 50, "param_fuzz_done": 56, "generated": 58,
-    "validating": 60, "correlate": 95, "done": 100,
+    "validating": 60, "verification": 93, "correlate": 95, "done": 100,
 }
 _STAGE_LABEL = {
     "start": "démarrage…", "seeds": "seeds", "katana": "katana…",
@@ -1102,6 +1113,7 @@ _STAGE_LABEL = {
     "dns_brute": "brute DNS des sous-domaines…", "dns_brute_done": "brute DNS",
     "param_fuzz": "fuzzing des paramètres…", "param_fuzz_done": "fuzzing params",
     "generated": "génération", "validating": "validation en cours",
+    "verification": "vérification du contenu (UHQ)…",
     "correlate": "corrélation…", "done": "terminé",
 }
 _VALIDATE_BAND = (60, 92)  # bande réservée à la validation (interpolée count/total)
@@ -1116,6 +1128,10 @@ def stage_progress(stage, count=0, total=None):
         frac = max(0.0, min(1.0, (count or 0) / total))
         pct = int(lo + (hi - lo) * frac)
         label = "validation %d/%d" % (count or 0, total)
+    elif stage == "verification" and total:
+        frac = max(0.0, min(1.0, (count or 0) / total))
+        pct = int(92 + (95 - 92) * frac)
+        label = "vérification UHQ %d/%d" % (count or 0, total)
     return max(0, min(100, pct)), label
 
 
@@ -1554,6 +1570,41 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
                 _vprog(_done)
     sites = ranking.site_scores(results) if (results and settings.get("rank", True)) else []
 
+    # --- UHQ : vérification de CONTENU (tier ultra haute qualité) -------------
+    # En mode HQ, on ne se contente pas de « vivant + chemin sensible » : on
+    # RÉCUPÈRE le corps des candidates fortes et on exige une signature propre au
+    # type (.env = CLÉ=valeur, .git/config = [core], actuator/env = JSON Spring,
+    # docker-compose = services:, dump = INSERT INTO…). Une page HTML / un
+    # soft-200 est rejeté. Seules les URL « confirmées » sont de l'UHQ. Rapide :
+    # ne porte que sur les quelques dizaines de candidates HQ vivantes.
+    if settings.get("hq") and settings.get("uhq", True) and results:
+        _cand = [u for u in urls
+                 if clearkey_feed.is_high_value(u)
+                 and (results.get(u, {}).get("real_hit")
+                      or results.get(u, {}).get("valid"))]
+        if _cand:
+            if progress:
+                progress("verification", 0, len(_cand))
+            _vdone = {"n": 0}
+
+            def _vp(done_n):
+                _vdone["n"] = done_n
+                if progress:
+                    progress("verification", done_n, len(_cand))
+
+            _conf = verify.verify_many(
+                _cand,
+                timeout=settings.get("validate_timeout", 6),
+                workers=min(10, settings.get("threads", 10) or 10),
+                user_agent=settings.get("user_agent") or verify.DEFAULT_USER_AGENT,
+                verify_tls=settings.get("verify_tls", True),
+                on_progress=_vp,
+            )
+            for _u, _c in _conf.items():
+                if _u in results:
+                    results[_u]["confirmed"] = bool(_c.get("confirmed"))
+                    results[_u]["exposure_kind"] = _c.get("kind", "")
+
     # --- Flux clearkey : liste réduite, diverse, « risque d'abord » -----------
     # Construit sur les cibles AUTORISÉES (clearkey sonde activement), donc cadré
     # sur le périmètre comme la validation. 100 % passif ici (tri de chaînes).
@@ -1680,6 +1731,7 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "crawl": args.crawl, "crawl_depth": args.crawl_depth, "max_pages": args.max_pages,
         "sitemap_max": getattr(args, "sitemap_max", 5000),
         "hq": getattr(args, "hq", False),
+        "uhq": getattr(args, "uhq", True),
         "common_crawl": args.common_crawl, "wayback": args.wayback,
         "cc_domain": args.cc_domain, "cc_date": args.cc_date,
         "paths": args.paths, "keys": args.keys, "patterns": args.patterns,

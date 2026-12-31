@@ -77,7 +77,7 @@ def _log_error(context: str, exc: BaseException) -> str:
 
 
 def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict = None,
-              scope: dict = None, feed: list = None) -> str:
+              scope: dict = None, feed: list = None, hq: bool = False) -> str:
     """Écrit chaque scan sur le disque (results/scan-<horodatage>/) : plus besoin
     d'exporter à la main. Renvoie le dossier créé. Ne lève jamais : un échec
     d'écriture ne doit pas faire perdre le résultat déjà en mémoire."""
@@ -90,34 +90,7 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
         stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
         d = Path("results") / f"scan-{stamp}"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "urls.txt").write_text(
-            "\n".join(r["url"] for r in rows) + ("\n" if rows else ""), encoding="utf-8")
-        # Flux clearkey : liste réduite/diverse/« risque d'abord » à sonder.
-        if feed:
-            (d / "clearkey-feed.txt").write_text(
-                "\n".join(feed) + "\n", encoding="utf-8")
-        with (d / "urls.csv").open("w", newline="", encoding="utf-8") as f:
-            w = _csv.writer(f)
-            # Colonnes provenance ajoutées : etat (exhaustivité), provenance
-            # (fiabilité de la source), sources, premiere_vue (date d'archive).
-            w.writerow(["url", "statut", "vivant", "criticite", "url_finale",
-                        "etat", "provenance", "fiabilite", "premiere_vue",
-                        "derniere_vue", "perimetre", "sources"])
-            for r in rows:
-                w.writerow([r["url"], r.get("status", ""), r.get("valid", ""),
-                            r.get("criticality", ""), r.get("final_url", ""),
-                            r.get("state", ""), r.get("provenance", ""),
-                            r.get("reliability", ""), r.get("first_seen", "") or "",
-                            r.get("last_seen", "") or "", r.get("scope", ""),
-                            "; ".join(r.get("sources", []) or [])])
-        # scores.txt : URL des sites qui ont un score > 0 (expositions
-        # constatées), MAIS prises dans le FLUX CURATÉ (clearkey-feed : plafonné
-        # par hôte, dédupliqué par gabarit, trié « risque d'abord ») et non dans
-        # le dump brut. Sinon un seul hôte « ferme à contenu » (des millions de
-        # pages distinctes) noie le fichier : on obtient alors des URL de
-        # qualité (les vraies expositions), pas du bruit. Repli sur le dump si
-        # le flux est absent. Tri : score de site décroissant, puis ordre du
-        # flux (déjà « risque d'abord ») à score égal.
+        # Scores par hôte (sert à scores.txt ET au tri de scores-hq.txt).
         _site_score = {s.get("domain"): s.get("score", 0) for s in sites}
         _scored_apex = {}
         for _dom, _sc in _site_score.items():
@@ -132,44 +105,75 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
                 return _site_score[h]
             return _scored_apex.get(generate_urls._registrable(h), 0)
 
-        _source = feed if feed else [r["url"] for r in rows]
-        _order = {u: i for i, u in enumerate(_source)}
-        _scored_urls = [u for u in _source if _host_score(u)]
-        _scored_urls.sort(key=lambda u: (-_host_score(u), _order.get(u, 0)))
-        (d / "scores.txt").write_text(
-            "\n".join(_scored_urls) + ("\n" if _scored_urls else ""),
-            encoding="utf-8")
-        # scores-hq.txt : TRÈS HAUTE QUALITÉ. Une URL n'y entre que si elle est
-        # À LA FOIS (1) pertinente sécurité — risk_rank>0 : .env / .git / .ssh /
-        # config / actuator / admin / api / endpoints JS… — ET (2) confirmée
-        # VIVANTE (valid), sur un site scoré. C'est le vrai signal exploitable :
-        # sur un gros scan, quelques dizaines d'URL au lieu de millions. Tout le
-        # reste est soit du 404 (chemins devinés qui n'existent pas), soit des
-        # pages de contenu sans intérêt sécurité. Tri : risque décroissant.
+        # scores-hq.txt : TRÈS HAUTE QUALITÉ — le SEUL fichier produit en mode HQ.
+        # Une URL n'y entre que si elle est À LA FOIS (1) pertinente sécurité —
+        # risk_rank>0 : .env / .git / .ssh / config / actuator / admin / api /
+        # endpoints JS… — ET (2) confirmée VIVANTE. On privilégie real_hit (vrai
+        # hit calibré soft-404 : anti catch-all) quand il est présent, sinon
+        # valid. En mode HQ on NE filtre PAS sur le score de site (une expo
+        # vivante EST le signal, quel que soit le score de l'hôte) ; hors HQ on
+        # garde le filtre site>0. Tri : risque décroissant.
         try:
             import clearkey_feed as _ck
+            _use_rh = any(("real_hit" in r) for r in rows)
+
+            def _live(r):
+                return r.get("real_hit") if _use_rh else r.get("valid")
+
             _hq = [r["url"] for r in rows
-                   if r.get("valid") and _host_score(r["url"]) and _ck.is_risk(r["url"])]
+                   if _live(r) and _ck.is_risk(r["url"])
+                   and (hq or _host_score(r["url"]))]
             _hq = sorted(set(_hq),
                          key=lambda u: (-_ck.risk_rank(u), -_host_score(u), u))
             (d / "scores-hq.txt").write_text(
                 "\n".join(_hq) + ("\n" if _hq else ""), encoding="utf-8")
         except Exception:
             pass
+
+        # Les autres fichiers (dump complet, flux à sonder, scores.txt,
+        # corrélation) ne sont PAS écrits en mode HQ : « le reste, j'en veux pas ».
+        if not hq:
+            (d / "urls.txt").write_text(
+                "\n".join(r["url"] for r in rows) + ("\n" if rows else ""),
+                encoding="utf-8")
+            # Flux clearkey : liste réduite/diverse/« risque d'abord » à sonder.
+            if feed:
+                (d / "clearkey-feed.txt").write_text(
+                    "\n".join(feed) + "\n", encoding="utf-8")
+            with (d / "urls.csv").open("w", newline="", encoding="utf-8") as f:
+                w = _csv.writer(f)
+                w.writerow(["url", "statut", "vivant", "criticite", "url_finale",
+                            "etat", "provenance", "fiabilite", "premiere_vue",
+                            "derniere_vue", "perimetre", "sources"])
+                for r in rows:
+                    w.writerow([r["url"], r.get("status", ""), r.get("valid", ""),
+                                r.get("criticality", ""), r.get("final_url", ""),
+                                r.get("state", ""), r.get("provenance", ""),
+                                r.get("reliability", ""), r.get("first_seen", "") or "",
+                                r.get("last_seen", "") or "", r.get("scope", ""),
+                                "; ".join(r.get("sources", []) or [])])
+            # scores.txt : flux curaté restreint aux sites scorés (liste à sonder).
+            _source = feed if feed else [r["url"] for r in rows]
+            _order = {u: i for i, u in enumerate(_source)}
+            _scored_urls = [u for u in _source if _host_score(u)]
+            _scored_urls.sort(key=lambda u: (-_host_score(u), _order.get(u, 0)))
+            (d / "scores.txt").write_text(
+                "\n".join(_scored_urls) + ("\n" if _scored_urls else ""),
+                encoding="utf-8")
+            with (d / "correlation.csv").open("w", newline="", encoding="utf-8") as f:
+                w = _csv.writer(f)
+                w.writerow(["lien", "preuve", "domaines", "nb_hotes", "asn", "ips"])
+                for c in clusters:
+                    w.writerow([c.get("lien", ""), c.get("preuve", ""),
+                                "; ".join(c.get("domaines", []) or []),
+                                c.get("nb_hotes", ""), c.get("asn", ""),
+                                "; ".join(c.get("ips", []) or [])])
         with (d / "sites.csv").open("w", newline="", encoding="utf-8") as f:
             w = _csv.writer(f)
             w.writerow(["domaine", "score", "vivants", "total", "indices"])
             for s in sites:
                 w.writerow([s.get("domain", ""), s.get("score", ""), s.get("live", ""),
                             s.get("total", ""), "; ".join(s.get("hits", []) or [])])
-        # Corrélation : un fichier dédié, lisible d'un coup d'œil.
-        with (d / "correlation.csv").open("w", newline="", encoding="utf-8") as f:
-            w = _csv.writer(f)
-            w.writerow(["lien", "preuve", "domaines", "nb_hotes", "asn", "ips"])
-            for c in clusters:
-                w.writerow([c.get("lien", ""), c.get("preuve", ""),
-                            "; ".join(c.get("domaines", []) or []), c.get("nb_hotes", ""),
-                            c.get("asn", ""), "; ".join(c.get("ips", []) or [])])
         (d / "scan.json").write_text(_json.dumps(
             {"genere_le": stamp, "nb_urls": len(rows), "nb_sites": len(sites),
              "inventaire": inventaire, "clusters": clusters, "scope": scope or {},
@@ -255,6 +259,9 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
                 "criticality": generate_urls.calculate_criticality(u),
                 "status": r.get("status_code") or r.get("status") or "",
                 "valid": r.get("valid", None),
+                # real_hit : « vrai hit » calibré soft-404 (la réponse DIFFÈRE du
+                # 404 mou de l'hôte). Signal fiable anti catch-all pour le HQ.
+                "real_hit": r.get("real_hit", None),
                 "final_url": r.get("final_url") if r.get("redirected") else "",
                 # Provenance / exhaustivité / fiabilité.
                 "state": meta["state"],              # live / known / dead
@@ -271,7 +278,8 @@ def _run_job(job_id: str, settings: Dict[str, Any]) -> None:
         inventaire = out.get("inventaire") or {}
         feed = out.get("feed") or []
         feed_stats = out.get("feed_stats") or {}
-        saved = _save_run(rows, out["sites"], clusters, inventaire, scope, feed)
+        saved = _save_run(rows, out["sites"], clusters, inventaire, scope, feed,
+                          hq=bool(settings.get("hq")))
         # Diff de snapshots : évolution vs le scan précédent (passif).
         evolution = _snapshot_diff(saved, rows) if saved else {}
         if saved and evolution:
@@ -365,7 +373,7 @@ def _run_veille_job(job_id: str, cfg: Dict[str, Any]) -> None:
 
 def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
     seeds = [s.strip() for s in (data.get("seeds") or "").splitlines() if s.strip()]
-    return {
+    s = {
         "seed_urls": seeds,
         "tranco": (data.get("tranco") or "").strip() or None,
         "tranco_top": int(data.get("tranco_top") or 0),
@@ -439,7 +447,35 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "feed_host_cap": int(data.get("feed_host_cap")
                              or clearkey_feed.DEFAULT_HOST_CAP),
         "feed_keep_assets": bool(data.get("feed_keep_assets")),
+        "hq": bool(data.get("hq")),
     }
+    if s["hq"]:
+        # Mode TRÈS HAUTE QUALITÉ, rapide : on ne cherche QUE des chemins
+        # sensibles vivants. Énumération d'hôtes (DNS brute + crt.sh) + wordlist
+        # sécurité + endpoints JS ; robots gardé mais sitemap coupé ; Wayback /
+        # Common Crawl / crawl / katana / param-fuzz coupés. Le pipeline ne
+        # validera que les URL « à risque » (rapide) et ne sortira que
+        # scores-hq.txt. Les wordlists prennent leurs défauts si non fournies.
+        s.update({
+            "discover": True, "extract_js": True,
+            "katana": False, "crawl": False,
+            "common_crawl": False, "wayback": False,
+            "crt_sh": True, "dns_brute": True, "param_fuzz": False,
+            "paths": True, "smtp": True, "extensions": True, "api_key": True,
+            "extended": True,
+            "validate": True, "rank": True,
+            "sitemap_max": -1,  # robots oui, contenu du sitemap non
+        })
+        _wl = Path(__file__).resolve().parent / "wordlists"
+        if not s.get("wordlist"):
+            _mw = _wl / "paths-medium.txt"
+            if _mw.exists():
+                s["wordlist"] = str(_mw)
+        if not s.get("dns_brute_wordlist"):
+            _sub = _wl / "subdomains.txt"
+            if _sub.exists():
+                s["dns_brute_wordlist"] = str(_sub)
+    return s
 
 
 def create_app(host: str = "127.0.0.1", port: int = 8711):
@@ -624,9 +660,12 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <p class="hint">Une URL par ligne. C'est la seule chose à remplir.</p>
 
     <h2>Profil</h2>
+    <label class="chk"><input type="radio" name="profil" value="hq" checked onchange="applyProfile(this.value)"> <b>HQ</b> — très haute qualité, rapide : ne cherche QUE les expositions vivantes (.env/.git/.ssh/actuator/config…). Sortie : <code>scores-hq.txt</code> uniquement</label>
     <label class="chk"><input type="radio" name="profil" value="rapide" onchange="applyProfile(this.value)"> <b>Rapide</b> — chemins + test de vivacité (rapide, discret)</label>
-    <label class="chk"><input type="radio" name="profil" value="complet" checked onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium, brute DNS + fuzzing params)</label>
-    <p class="hint">Le profil coche tout pour toi, y compris le scan actif (brute DNS + fuzzing de params), toujours cadré sur le périmètre déclaré. « Complet » est plus long et plus bruyant sur les cibles. Les options ci-dessous ne servent qu'à ajuster finement.</p>
+    <label class="chk"><input type="radio" name="profil" value="complet" onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium, brute DNS + fuzzing params)</label>
+    <p class="hint"><b>HQ</b> est le mode recommandé : il énumère les sous-domaines (DNS brute + crt.sh), teste les chemins sensibles + les fichiers JS sur chaque hôte, et ne garde que ce qui est vivant. Rapide, un seul fichier en sortie. « Complet » collecte tout (plus long, beaucoup de bruit). Les options ci-dessous n'ajustent que les modes Rapide/Complet.</p>
+    <input type="checkbox" id="hq" style="display:none">
+    <input type="number" id="sitemap_max" style="display:none" value="5000">
 
     <details class="adv" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
     <summary style="cursor:pointer;color:var(--acc);font-weight:600">⚙ Options avancées (facultatif)</summary>
@@ -800,6 +839,23 @@ let DATA={rows:[],sites:[],clusters:[],inventaire:{},scope:{},evolution:{},feed:
 function val(id){const e=document.getElementById(id);return e.type==='checkbox'?e.checked:e.value;}
 function setChk(id,v){document.getElementById(id).checked=v;}
 function applyProfile(p){
+  // Mode HQ : très haute qualité, rapide. Le serveur impose la config focalisée
+  // (énum hôtes + wordlist sécurité + JS, sitemap/archives/crawl coupés) ; ici
+  // on reflète juste l'état dans l'UI et on pose le drapeau hq.
+  if(p==='hq'){
+    setChk('hq',true);
+    ['discover','extract_js','crt_sh','dns_brute','paths','smtp','extensions',
+     'api_key','validate','async_mode'].forEach(i=>setChk(i,true));
+    ['katana','common_crawl','wayback','crawl','param_fuzz'].forEach(i=>setChk(i,false));
+    document.getElementById('wordlist').value='wordlists/paths-medium.txt';
+    document.getElementById('dns_brute_wordlist').value='wordlists/subdomains.txt';
+    document.getElementById('param_fuzz_wordlist').value='';
+    document.getElementById('sitemap_max').value=-1;
+    document.getElementById('depth').value=1;
+    return;
+  }
+  setChk('hq',false);
+  document.getElementById('sitemap_max').value=5000;
   // Un profil pré-coche les options avancées : le novice n'a rien à toucher.
   const full = (p==='complet');
   // Crawl profond HTML retiré du Complet : clearkey (le scanner en aval) re-crawle
@@ -818,7 +874,7 @@ function applyProfile(p){
   document.getElementById('param_fuzz_wordlist').value = full ? 'wordlists/params.txt' : '';
   document.getElementById('depth').value = 1;  // pas de pagination /page/N par défaut
 }
-window.addEventListener('DOMContentLoaded',()=>{applyProfile('complet');showView('gen');});
+window.addEventListener('DOMContentLoaded',()=>{applyProfile('hq');showView('gen');});
 
 // ---- Onglet Veille -------------------------------------------------------
 function showView(v){
@@ -874,7 +930,7 @@ async function launch(){
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
     'dns_brute','dns_brute_wordlist','param_fuzz','param_fuzz_wordlist','param_fuzz_max_urls','param_fuzz_batch',
     'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra',
-    'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets'];
+    'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets','hq','sitemap_max'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
   setStatus('Lancement…');setBar(0,true);

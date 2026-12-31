@@ -476,6 +476,16 @@ Examples:
              "aligné sur Wayback/Common Crawl). Évite qu'un site doorway inonde le scan.",
     )
     parser.add_argument(
+        "--hq",
+        dest="hq",
+        action="store_true",
+        help="Mode TRÈS HAUTE QUALITÉ, rapide : énumère les hôtes (DNS brute + "
+             "crt.sh), teste UNIQUEMENT les chemins sensibles (.env/.git/.ssh/"
+             "actuator/config/backups…) + les endpoints JS sur chaque hôte, et ne "
+             "garde que ceux qui sont VIVANTS (real_hit). Coupe sitemap, Wayback, "
+             "Common Crawl, crawl et param-fuzz. Sortie : scores-hq.txt seulement.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Skip URLs already present in the existing output file (.txt/.ndjson)",
@@ -1278,9 +1288,13 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
                 paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
                 res["robots"] = paths
                 sm_urls: List[str] = []
+                # sm_cap < 0 : mode HQ — on garde les chemins de robots.txt mais
+                # on NE récupère PAS le contenu du sitemap (source de bruit massif).
+                _smaps = [] if sm_cap < 0 else (
+                    list(sitemaps) + [base.rstrip("/") + "/sitemap.xml"])
                 # Budget partagé entre les sitemaps d'une même seed : on arrête
                 # d'aller chercher dès que le plafond du hôte est atteint.
-                for sm in list(sitemaps) + [base.rstrip("/") + "/sitemap.xml"]:
+                for sm in _smaps:
                     if sm_cap and len(sm_urls) >= sm_cap:
                         break
                     remaining = (sm_cap - len(sm_urls)) if sm_cap else 0
@@ -1491,6 +1505,15 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     results = None
     if settings.get("validate") and urls:
         targets = sorted(in_scope) if scope_enforce else urls
+        if settings.get("hq"):
+            # Mode HQ : on ne valide QUE les URL à signal de sécurité
+            # (risk_rank>0). Inutile de sonder des pages de contenu : elles ne
+            # finiront jamais dans scores-hq.txt. D'où la rapidité. On restreint
+            # aussi la liste globale à ce set focalisé, pour que tout l'aval
+            # (lignes, sites, scan.json) reste petit — « le reste, j'en veux pas ».
+            targets = [u for u in targets if clearkey_feed.is_risk(u)]
+            urls = sorted(set(targets))
+            in_scope = set(targets)
         total_t = len(targets)
         if progress:
             progress("validating", 0, total_t)
@@ -1532,16 +1555,21 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     # --- Flux clearkey : liste réduite, diverse, « risque d'abord » -----------
     # Construit sur les cibles AUTORISÉES (clearkey sonde activement), donc cadré
     # sur le périmètre comme la validation. 100 % passif ici (tri de chaînes).
-    feed_src = sorted(in_scope) if scope_enforce else list(urls)
-    feed_info = clearkey_feed.build_feed(
-        feed_src,
-        reps_per_template=settings.get("feed_reps_per_template",
-                                       clearkey_feed.DEFAULT_REPS_PER_TEMPLATE),
-        misc_per_host=settings.get("feed_misc_per_host",
-                                   clearkey_feed.DEFAULT_MISC_PER_HOST),
-        host_cap=settings.get("feed_host_cap", clearkey_feed.DEFAULT_HOST_CAP),
-        keep_assets=settings.get("feed_keep_assets", clearkey_feed.DEFAULT_KEEP_ASSETS),
-    )
+    if settings.get("hq"):
+        # Mode HQ : on ne produit pas de flux à sonder — la sortie est
+        # scores-hq.txt (expositions DÉJÀ vivantes), pas une liste pour clearkey.
+        feed_info = {"feed": [], "stats": {}}
+    else:
+        feed_src = sorted(in_scope) if scope_enforce else list(urls)
+        feed_info = clearkey_feed.build_feed(
+            feed_src,
+            reps_per_template=settings.get("feed_reps_per_template",
+                                           clearkey_feed.DEFAULT_REPS_PER_TEMPLATE),
+            misc_per_host=settings.get("feed_misc_per_host",
+                                       clearkey_feed.DEFAULT_MISC_PER_HOST),
+            host_cap=settings.get("feed_host_cap", clearkey_feed.DEFAULT_HOST_CAP),
+            keep_assets=settings.get("feed_keep_assets", clearkey_feed.DEFAULT_KEEP_ASSETS),
+        )
 
     scope_info = {
         "apexes": sorted(scope_apexes),
@@ -1599,6 +1627,40 @@ def _settings_from_args(args) -> Dict[str, Any]:
             _par = _wl / "params.txt"
             if _par.exists():
                 args.param_fuzz_wordlist = str(_par)
+    if getattr(args, "hq", False):
+        # Mode TRÈS HAUTE QUALITÉ, rapide. On ne cherche QUE ce qui peut finir
+        # dans scores-hq.txt : des chemins sensibles VIVANTS. Donc :
+        #  - on énumère les hôtes (DNS brute + crt.sh), peu coûteux ;
+        #  - on génère la wordlist sécurité (.env/.git/.ssh/actuator/config…) ;
+        #  - on extrait les endpoints JS (peuvent porter des clés) ;
+        #  - robots.txt gardé (chemins révélés), mais SITEMAP coupé (sitemap_max
+        #    = -1), car c'est la source de bruit massif ;
+        #  - Wayback / Common Crawl / crawl profond / katana / param-fuzz COUPÉS
+        #    (lents et ne produisent pas d'expositions vivantes nouvelles).
+        # Le pipeline ne validera ensuite QUE les URL « à risque » (voir
+        # run_pipeline), d'où la rapidité, et ne sortira que scores-hq.txt.
+        args.discover = True
+        args.extract_js = True
+        args.katana = False
+        args.crawl = False
+        args.common_crawl = False
+        args.wayback = False
+        args.crt_sh = True
+        args.dns_brute = True
+        args.param_fuzz = False
+        args.paths = args.smtp = args.extensions = args.api_key = True
+        args.extended = True
+        args.validate = args.rank_sites = True
+        args.sitemap_max = -1  # robots oui, contenu du sitemap non
+        _wl = Path(__file__).resolve().parent / "wordlists"
+        if not args.wordlist:
+            _mw = _wl / "paths-medium.txt"
+            if _mw.exists():
+                args.wordlist = str(_mw)
+        if not args.dns_brute_wordlist:
+            _sub = _wl / "subdomains.txt"
+            if _sub.exists():
+                args.dns_brute_wordlist = str(_sub)
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,
@@ -1615,6 +1677,7 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "discover": args.discover, "extract_js": args.extract_js,
         "crawl": args.crawl, "crawl_depth": args.crawl_depth, "max_pages": args.max_pages,
         "sitemap_max": getattr(args, "sitemap_max", 5000),
+        "hq": getattr(args, "hq", False),
         "common_crawl": args.common_crawl, "wayback": args.wayback,
         "cc_domain": args.cc_domain, "cc_date": args.cc_date,
         "paths": args.paths, "keys": args.keys, "patterns": args.patterns,

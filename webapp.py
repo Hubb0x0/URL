@@ -110,15 +110,32 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
                             r.get("reliability", ""), r.get("first_seen", "") or "",
                             r.get("last_seen", "") or "", r.get("scope", ""),
                             "; ".join(r.get("sources", []) or [])])
-        # scores.txt : UNIQUEMENT les URL (une par ligne) des sites qui ont un
-        # score > 0 (expositions constatées). Les URL des sites à score 0 sont
-        # exclues. Triées par score de site décroissant, puis par URL — pour
-        # filtrer vite sur ce qui compte.
+        # scores.txt : URL des sites qui ont un score > 0 (expositions
+        # constatées), MAIS prises dans le FLUX CURATÉ (clearkey-feed : plafonné
+        # par hôte, dédupliqué par gabarit, trié « risque d'abord ») et non dans
+        # le dump brut. Sinon un seul hôte « ferme à contenu » (des millions de
+        # pages distinctes) noie le fichier : on obtient alors des URL de
+        # qualité (les vraies expositions), pas du bruit. Repli sur le dump si
+        # le flux est absent. Tri : score de site décroissant, puis ordre du
+        # flux (déjà « risque d'abord ») à score égal.
         _site_score = {s.get("domain"): s.get("score", 0) for s in sites}
-        _scored_urls = [r["url"] for r in rows
-                        if _site_score.get(urlparse(r["url"]).netloc or r["url"], 0)]
-        _scored_urls.sort(
-            key=lambda u: (-_site_score.get(urlparse(u).netloc or u, 0), u))
+        _scored_apex = {}
+        for _dom, _sc in _site_score.items():
+            if _sc:
+                _ap = generate_urls._registrable((_dom or "").split("/")[0])
+                if _ap:
+                    _scored_apex[_ap] = max(_scored_apex.get(_ap, 0), _sc)
+
+        def _host_score(u):
+            h = urlparse(u).netloc or u
+            if _site_score.get(h):
+                return _site_score[h]
+            return _scored_apex.get(generate_urls._registrable(h), 0)
+
+        _source = feed if feed else [r["url"] for r in rows]
+        _order = {u: i for i, u in enumerate(_source)}
+        _scored_urls = [u for u in _source if _host_score(u)]
+        _scored_urls.sort(key=lambda u: (-_host_score(u), _order.get(u, 0)))
         (d / "scores.txt").write_text(
             "\n".join(_scored_urls) + ("\n" if _scored_urls else ""),
             encoding="utf-8")
@@ -999,10 +1016,16 @@ function dl(which,fmt){
       a.download='scores.txt';document.body.appendChild(a);a.click();a.remove();return;
     }
     name='scores.txt';
+    // Repli : on part du FLUX curaté (DATA.feed, plafonné par hôte) et non du
+    // dump, filtré sur les sites scorés (hôte exact ou apex), ordre du flux.
     const sc={}; (DATA.sites||[]).forEach(s=>{sc[s.domain]=s.score||0;});
+    const apex=h=>{h=(h||'').split(':')[0].split('/')[0];const p=h.split('.');return p.length>=2?p.slice(-2).join('.'):h;};
+    const scApex={}; Object.keys(sc).forEach(d=>{if(sc[d]>0){const a=apex(d);scApex[a]=Math.max(scApex[a]||0,sc[d]);}});
     const host=u=>{try{return new URL(u).host;}catch(e){return u;}};
-    const urls=(DATA.rows||[]).map(x=>x.url).filter(u=>sc[host(u)]>0)
-      .sort((a,b)=>(sc[host(b)]-sc[host(a)])||(a<b?-1:a>b?1:0));
+    const hs=u=>{const h=host(u);return sc[h]>0?sc[h]:(scApex[apex(h)]||0);};
+    const src=(DATA.feed&&DATA.feed.length)?DATA.feed:(DATA.rows||[]).map(x=>x.url);
+    const ord=new Map(src.map((u,i)=>[u,i]));
+    const urls=src.filter(u=>hs(u)>0).sort((a,b)=>(hs(b)-hs(a))||((ord.get(a)||0)-(ord.get(b)||0)));
     txt=urls.join('\n');}
   else{
     // Export complet des URL : téléchargé depuis les fichiers du scan (disque)

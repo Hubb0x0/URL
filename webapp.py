@@ -689,6 +689,7 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
     <h2>Profil</h2>
     <label class="chk"><input type="radio" name="profil" value="hq" checked onchange="applyProfile(this.value)"> <b>HQ</b> — très haute qualité, rapide : ne cherche QUE les expositions vivantes (.env/.git/.ssh/actuator/config…). Sortie : <code>scores-hq.txt</code> uniquement</label>
     <label class="chk"><input type="radio" name="profil" value="rapide" onchange="applyProfile(this.value)"> <b>Rapide</b> — chemins + test de vivacité (rapide, discret)</label>
+    <label class="chk"><input type="radio" name="profil" value="sensible" onchange="applyProfile(this.value)"> <b>Sensible</b> — teste UNIQUEMENT les chemins secrets (.env/.git/.aws/.ssh/config/dumps/actuator…) sur chaque host, rien d'autre. Le plus rapide pour « mes sites laissent-ils fuiter des identifiants API/SMTP ? ». Sortie : <code>scores-hq.txt</code> + <code>scores-uhq.txt</code></label>
     <label class="chk"><input type="radio" name="profil" value="complet" onchange="applyProfile(this.value)"> <b>Complet</b> — tout activé d'un coup (katana, crawl, crt.sh, Wayback, Common Crawl, wordlist medium, brute DNS + fuzzing params)</label>
     <p class="hint"><b>HQ</b> est le mode recommandé : il énumère les sous-domaines (DNS brute + crt.sh), teste les chemins sensibles + les fichiers JS sur chaque hôte, et ne garde que ce qui est vivant. Rapide, un seul fichier en sortie (<code>scores-hq.txt</code>). « Complet » collecte tout (plus long, beaucoup de bruit). Rien n'est perdu : tout ce que HQ désactive (katana, crawl, Wayback, Common Crawl, fuzzing params, sitemap) reste dans les <b>options avancées</b> ci-dessous et peut être réactivé — même en HQ.</p>
     <input type="checkbox" id="hq" style="display:none">
@@ -916,6 +917,22 @@ function applyProfile(p){
     document.getElementById('sitemap_max').value=-1;
     document.getElementById('depth').value=1;
     document.getElementById('async_concurrency').value=200;  // gros volumes en HQ
+    return;
+  }
+  if(p==='sensible'){
+    // Variante allégée de HQ : QUE les chemins secrets (sensitive.txt), aucune
+    // découverte ni énumération. Le serveur garde le comportement hq (valide le
+    // fort + vérif UHQ + sortie scores-hq/uhq) et respecte ces cases + wordlist.
+    setChk('hq',true);
+    ['paths','validate','async_mode'].forEach(i=>setChk(i,true));
+    ['discover','extract_js','crt_sh','dns_brute','katana','crawl','common_crawl',
+     'wayback','param_fuzz','smtp','extensions','api_key'].forEach(i=>setChk(i,false));
+    document.getElementById('wordlist').value='wordlists/sensitive.txt';
+    document.getElementById('dns_brute_wordlist').value='';
+    document.getElementById('param_fuzz_wordlist').value='';
+    document.getElementById('sitemap_max').value=-1;
+    document.getElementById('depth').value=1;
+    document.getElementById('async_concurrency').value=200;
     return;
   }
   setChk('hq',false);

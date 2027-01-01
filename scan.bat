@@ -1,17 +1,21 @@
 @echo off
 rem ============================================================
-rem  URL-sentinel : scan gros volume (mode HQ, rapide)
+rem  URL-sentinel : "mes sites fuient-ils des identifiants ?"
+rem  Mode SENSIBLE : sonde uniquement les chemins secrets
+rem  (.env/.git/.aws/.ssh/config/dumps/actuator...) sur chaque
+rem  host, valide la vivacite, PUIS verifie le contenu (UHQ).
 rem  Usage :
-rem    - double-clic  -> utilise seeds.txt (ou demande le chemin)
-rem    - glisser-deposer un fichier .txt SUR ce .bat -> l'utilise
+rem    - double-clic            -> utilise seeds.txt (ou demande)
+rem    - glisser-deposer un .txt SUR ce .bat -> l'utilise
 rem ============================================================
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-title URL-sentinel - scan gros volume
+title URL-sentinel - scan secrets
 
 echo ============================================================
-echo   URL-sentinel : scan gros volume (mode HQ, rapide)
+echo   URL-sentinel : detection d'identifiants en clair
+echo   (.env / .git / .aws / config / dumps / actuator ...)
 echo ============================================================
 echo.
 
@@ -24,7 +28,7 @@ goto have_seeds
 :ask_seeds
 echo Fichier de seeds introuvable : "%SEEDS%"
 echo.
-set /p "SEEDS=Chemin du fichier de seeds (une URL par ligne) : "
+set /p "SEEDS=Chemin du fichier (un host/URL par ligne) : "
 if not exist "%SEEDS%" (
   echo.
   echo [ERREUR] Fichier introuvable : "%SEEDS%"
@@ -34,60 +38,52 @@ if not exist "%SEEDS%" (
 )
 
 :have_seeds
-rem --- Compte des seeds (info)
 set "N=0"
 for /f %%A in ('type "%SEEDS%" ^| find /c /v ""') do set "N=%%A"
-echo Seeds : %N% ligne(s)   (%SEEDS%)
+echo Hosts : %N% ligne(s)   (%SEEDS%)
 echo.
 
-rem --- 2) Nom de sortie (reprenable) : base sur le nom du fichier de seeds
+rem --- 2) Nom de sortie base sur le fichier de seeds
 if not exist "results" mkdir "results"
 set "BASE=%~n1"
 if "%BASE%"=="" for %%F in ("%SEEDS%") do set "BASE=%%~nF"
 if "%BASE%"=="" set "BASE=scan"
 set "OUT=results\%BASE%.ndjson"
+set "EXP=results\%BASE%-exposed.txt"
 
-rem --- 3) Seeds en parallele (levier n1 de vitesse), defaut 48, max 64
-set "DW=48"
-set /p "DW=Seeds en parallele [Entree=48, max 64] : "
-if "%DW%"=="" set "DW=48"
+rem --- 3) Concurrence (requetes en parallele). Defaut 200.
+rem En mode sensible il n'y a PAS de phase decouverte : le seul levier de vitesse
+rem est la concurrence de validation/verification.
+set "CONC=200"
+set /p "CONC=Requetes en parallele [Entree=200] : "
+if "%CONC%"=="" set "CONC=200"
 
-rem --- 4) Mode
-echo.
-echo   [1] RAPIDE       async, le plus vite (ecrit le resultat a la FIN)
-echo   [2] REPRENABLE   ecrit au fil de l'eau, reprend si coupure (un peu moins vite)
-echo.
-set "MODE=1"
-set /p "MODE=Ton choix [Entree=1] : "
-if "%MODE%"=="2" goto mode_safe
-
-:mode_fast
 echo.
 echo ------------------------------------------------------------
-echo  Mode RAPIDE (async) ^| workers=%DW% ^| sortie=%OUT%
+echo  Mode SENSIBLE ^| concurrence=%CONC% ^| sortie=%OUT%
 echo ------------------------------------------------------------
 echo.
-python generate_urls.py -i "%SEEDS%" --hq --async --discover-workers %DW% --resume -o "%OUT%"
-goto done
 
-:mode_safe
-echo.
-echo ------------------------------------------------------------
-echo  Mode REPRENABLE ^| workers=%DW% ^| threads=20 ^| sortie=%OUT%
-echo  (relance ce .bat apres une coupure : il reprend tout seul)
-echo ------------------------------------------------------------
-echo.
-python generate_urls.py -i "%SEEDS%" --hq --discover-workers %DW% --threads 20 --resume -o "%OUT%"
-goto done
-
-:done
+python generate_urls.py -i "%SEEDS%" --sensitive --async --async-concurrency %CONC% -o "%OUT%"
 set "RC=%ERRORLEVEL%"
+
 echo.
-if "%RC%"=="0" (
-  echo [OK] Termine. Resultats : %OUT%
-) else (
-  echo [!] Arret ^(code %RC%^). Relance ce .bat pour REPRENDRE la ou ca s'est arrete.
+if not "%RC%"=="0" (
+  echo [!] Arret ^(code %RC%^). Relance ce .bat pour refaire le scan.
+  echo.
+  pause
+  exit /b %RC%
 )
+
+echo ------------------------------------------------------------
+echo  Extraction des expositions CONFIRMEES...
+echo ------------------------------------------------------------
+python extract_confirmed.py "%OUT%" "%EXP%"
+
+echo.
+echo [OK] Termine.
+echo   - brut   : %OUT%
+echo   - confirme : %EXP%
 echo.
 pause
 endlocal

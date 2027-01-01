@@ -511,6 +511,17 @@ Examples:
              "Common Crawl, crawl et param-fuzz. Sortie : scores-hq.txt seulement.",
     )
     parser.add_argument(
+        "--sensitive",
+        dest="sensitive",
+        action="store_true",
+        help="Mode « chemins sensibles uniquement » : variante allégée de --hq. "
+             "Sonde UNIQUEMENT les ~42 chemins secrets de wordlists/sensitive.txt "
+             "(.env/.git/.aws/.ssh/config/dumps/actuator…) sur chaque host fourni, "
+             "SANS découverte (robots/JS) ni énumération d'hôtes (crt.sh/brute DNS). "
+             "Garde la validation + la vérification de contenu UHQ. Le plus rapide "
+             "pour « mes propres sites laissent-ils fuiter des identifiants ? ».",
+    )
+    parser.add_argument(
         "--no-uhq",
         dest="uhq",
         action="store_false",
@@ -911,6 +922,15 @@ def _json_entry(url: str, results: Dict[str, Any]) -> Dict[str, Any]:
         entry["valid"] = r.get("valid")
         if r.get("redirected"):
             entry["final_url"] = r.get("final_url")
+        # Signaux HQ/UHQ quand le pipeline les a produits (modes --hq / --sensitive) :
+        # real_hit (anti catch-all) et surtout confirmed + exposure_kind (la vérif de
+        # CONTENU). Sans ça, le CLI jetait le verdict UHQ et on ne pouvait pas filtrer
+        # les expositions CONFIRMÉES (grep '"confirmed": true') dans la sortie.
+        if "real_hit" in r:
+            entry["real_hit"] = r.get("real_hit")
+        if "confirmed" in r:
+            entry["confirmed"] = r.get("confirmed")
+            entry["exposure_kind"] = r.get("exposure_kind", "")
     return entry
 
 
@@ -1729,6 +1749,16 @@ def _settings_from_args(args) -> Dict[str, Any]:
             _par = _wl / "params.txt"
             if _par.exists():
                 args.param_fuzz_wordlist = str(_par)
+    if getattr(args, "sensitive", False):
+        # Mode « chemins sensibles uniquement » : variante allégée de HQ. On pose
+        # le drapeau hq AVANT le bloc hq (pour hériter : valider le fort + vérif
+        # UHQ + sortie scores-hq/uhq), et on impose la wordlist sensitive.txt ici
+        # pour que le bloc hq ne mette PAS paths-medium à la place. Les sources
+        # (découverte/énumération) seront coupées juste après le bloc hq.
+        args.hq = True
+        _swl = Path(__file__).resolve().parent / "wordlists" / "sensitive.txt"
+        if not args.wordlist and _swl.exists():
+            args.wordlist = str(_swl)
     if getattr(args, "hq", False):
         # Mode TRÈS HAUTE QUALITÉ, rapide. On ne cherche QUE ce qui peut finir
         # dans scores-hq.txt : des chemins sensibles VIVANTS. Donc :
@@ -1763,6 +1793,16 @@ def _settings_from_args(args) -> Dict[str, Any]:
             _sub = _wl / "subdomains.txt"
             if _sub.exists():
                 args.dns_brute_wordlist = str(_sub)
+    if getattr(args, "sensitive", False):
+        # On annule les sources que le bloc hq venait d'activer : ni découverte
+        # (robots/sitemap/JS), ni énumération d'hôtes (crt.sh/brute DNS), ni
+        # génération SMTP/extensions/clés/extended. On ne garde QUE les chemins
+        # (paths, wordlist sensitive.txt) + validation + UHQ.
+        args.discover = args.extract_js = args.crt_sh = args.dns_brute = False
+        args.katana = args.crawl = args.common_crawl = args.wayback = False
+        args.param_fuzz = False
+        args.smtp = args.extensions = args.api_key = False
+        args.extended = False
     # Concurrence async : défaut 200 en HQ (gros volumes), 100 sinon. Une valeur
     # explicite passée en CLI (--async-concurrency N) l'emporte toujours.
     _ac = getattr(args, "async_concurrency", None)

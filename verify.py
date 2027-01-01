@@ -190,7 +190,12 @@ _COMPILED = [(re.compile(p), kind, fn) for p, kind, fn in _RULES]
 
 def classify(url: str) -> Optional[tuple]:
     """Renvoie (kind, verifier) pour l'URL, ou None si aucun type connu."""
-    path = (urlsplit(url).path or "").lower()
+    try:
+        path = (urlsplit(url).path or "").lower()
+    except Exception:
+        # urlsplit peut lever ValueError sur une URL malformée (port invalide,
+        # IPv6 cassé…). On ne classe pas, on ne lève jamais.
+        return None
     for rx, kind, fn in _COMPILED:
         if rx.search(path):
             return kind, fn
@@ -225,7 +230,11 @@ def verify_exposure(
             if len(body) >= MAX_BYTES:
                 break
         resp.close()
-    except requests.exceptions.RequestException as e:
+    except Exception as e:
+        # Best-effort : au-delà des RequestException, requests/urllib3 peut lever
+        # une LocationParseError BRUTE (hôte malformé, ex. "cdn...%3C") qui n'est
+        # PAS une RequestException. On ne confirme pas cette URL, on ne lève
+        # JAMAIS : sinon verify_many (ex.map) propagerait et tuerait tout le scan.
         return {"url": url, "confirmed": False, "kind": kind, "reason": f"erreur: {e}"}
 
     # Garde-fou global : une page HTML n'est jamais un fichier brut, SAUF les

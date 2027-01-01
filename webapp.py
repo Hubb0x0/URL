@@ -134,10 +134,13 @@ def _save_run(rows: list, sites: list, clusters: list = None, inventaire: dict =
             # scores-uhq.txt : ULTRA HAUTE QUALITÉ. Sous-ensemble de HQ dont le
             # CONTENU a été vérifié (confirmed) : l'exposition est certaine, pas
             # seulement « chemin sensible + vivant ». C'est la liste à exploiter
-            # en priorité. (Écrit seulement s'il y a eu une passe de vérif.)
+            # en priorité. (Écrit seulement s'il y a eu une passe de vérif :
+            # chaque row porte TOUJOURS la clé "confirmed" (défaut None), donc on
+            # teste la VALEUR, pas la présence de la clé — sinon on écrirait un
+            # scores-uhq.txt vide même hors mode UHQ.)
             _uhq = [u for u in _hq
                     if _confirmed.get(u) is True]
-            if any(("confirmed" in r) for r in rows):
+            if any((r.get("confirmed") is not None) for r in rows):
                 (d / "scores-uhq.txt").write_text(
                     "\n".join(_uhq) + ("\n" if _uhq else ""), encoding="utf-8")
         except Exception:

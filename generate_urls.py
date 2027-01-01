@@ -1606,32 +1606,39 @@ def run_pipeline(settings: Dict[str, Any], progress=None) -> Dict[str, Any]:
     # soft-200 est rejeté. Seules les URL « confirmées » sont de l'UHQ. Rapide :
     # ne porte que sur les quelques dizaines de candidates HQ vivantes.
     if settings.get("hq") and settings.get("uhq", True) and results:
-        _cand = [u for u in urls
-                 if clearkey_feed.is_high_value(u)
-                 and (results.get(u, {}).get("real_hit")
-                      or results.get(u, {}).get("valid"))]
-        if _cand:
-            if progress:
-                progress("verification", 0, len(_cand))
-            _vdone = {"n": 0}
-
-            def _vp(done_n):
-                _vdone["n"] = done_n
+        # Ceinture de sécurité : la vérif de contenu est la toute dernière étape
+        # avant l'écriture des fichiers. Une erreur inattendue ici (URL malformée,
+        # bug d'un vérificateur…) ne doit JAMAIS faire perdre TOUT le scan. On
+        # récupère au mieux, on note l'erreur, et le scan se termine quand même.
+        try:
+            _cand = [u for u in urls
+                     if clearkey_feed.is_high_value(u)
+                     and (results.get(u, {}).get("real_hit")
+                          or results.get(u, {}).get("valid"))]
+            if _cand:
                 if progress:
-                    progress("verification", done_n, len(_cand))
+                    progress("verification", 0, len(_cand))
+                _vdone = {"n": 0}
 
-            _conf = verify.verify_many(
-                _cand,
-                timeout=settings.get("validate_timeout", 6),
-                workers=min(10, settings.get("threads", 10) or 10),
-                user_agent=settings.get("user_agent") or verify.DEFAULT_USER_AGENT,
-                verify_tls=settings.get("verify_tls", True),
-                on_progress=_vp,
-            )
-            for _u, _c in _conf.items():
-                if _u in results:
-                    results[_u]["confirmed"] = bool(_c.get("confirmed"))
-                    results[_u]["exposure_kind"] = _c.get("kind", "")
+                def _vp(done_n):
+                    _vdone["n"] = done_n
+                    if progress:
+                        progress("verification", done_n, len(_cand))
+
+                _conf = verify.verify_many(
+                    _cand,
+                    timeout=settings.get("validate_timeout", 6),
+                    workers=min(10, settings.get("threads", 10) or 10),
+                    user_agent=settings.get("user_agent") or verify.DEFAULT_USER_AGENT,
+                    verify_tls=settings.get("verify_tls", True),
+                    on_progress=_vp,
+                )
+                for _u, _c in _conf.items():
+                    if _u in results:
+                        results[_u]["confirmed"] = bool(_c.get("confirmed"))
+                        results[_u]["exposure_kind"] = _c.get("kind", "")
+        except Exception as _e:
+            _log_error("vérification (UHQ)", "candidates", _e)
 
     # --- Flux clearkey : liste réduite, diverse, « risque d'abord » -----------
     # Construit sur les cibles AUTORISÉES (clearkey sonde activement), donc cadré

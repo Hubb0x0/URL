@@ -27,6 +27,20 @@ import provenance
 import clearkey_feed
 import verify
 
+
+def _log_error(phase: str, target: str, exc: Exception) -> None:
+    """Signale une erreur non fatale (une phase de découverte sur une seed) sur
+    stderr, en une ligne, sans interrompre le scan. La découverte est
+    best-effort : on perd au pire les extras de cette seule seed."""
+    try:
+        sys.stderr.write(
+            "  ! %s a échoué sur %s : %s: %s\n"
+            % (phase, target, type(exc).__name__, exc)
+        )
+        sys.stderr.flush()
+    except Exception:
+        pass
+
 # Default configuration values
 DEFAULT_PATHS = [
     "/api",
@@ -1299,29 +1313,43 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
         sm_cap = 5000 if sm_cap is None else int(sm_cap)
 
         def _discover_one(base: str) -> Dict[str, Any]:
+            # Chaque phase est isolée : une seule seed qui provoque une erreur
+            # inattendue (URL malformée dans une page, hôte qui casse le parseur,
+            # etc.) ne doit JAMAIS faire planter tout le scan via _ex.map. On
+            # récupère au mieux, on note l'erreur, on continue.
             res: Dict[str, Any] = {"robots": [], "sitemap": [], "js": [], "crawl": []}
             if want_disc:
-                paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
-                res["robots"] = paths
-                sm_urls: List[str] = []
-                # sm_cap < 0 : mode HQ — on garde les chemins de robots.txt mais
-                # on NE récupère PAS le contenu du sitemap (source de bruit massif).
-                _smaps = [] if sm_cap < 0 else (
-                    list(sitemaps) + [base.rstrip("/") + "/sitemap.xml"])
-                # Budget partagé entre les sitemaps d'une même seed : on arrête
-                # d'aller chercher dès que le plafond du hôte est atteint.
-                for sm in _smaps:
-                    if sm_cap and len(sm_urls) >= sm_cap:
-                        break
-                    remaining = (sm_cap - len(sm_urls)) if sm_cap else 0
-                    sm_urls.extend(discovery.fetch_sitemap_urls(
-                        sm, user_agent=ua, max_urls=remaining))
-                res["sitemap"] = sm_urls[:sm_cap] if sm_cap else sm_urls
+                try:
+                    paths, sitemaps = discovery.fetch_robots_paths(base, user_agent=ua)
+                    res["robots"] = paths
+                    sm_urls: List[str] = []
+                    # sm_cap < 0 : mode HQ — on garde les chemins de robots.txt
+                    # mais on NE récupère PAS le contenu du sitemap (bruit massif).
+                    _smaps = [] if sm_cap < 0 else (
+                        list(sitemaps) + [base.rstrip("/") + "/sitemap.xml"])
+                    # Budget partagé entre les sitemaps d'une même seed : on
+                    # arrête dès que le plafond du hôte est atteint.
+                    for sm in _smaps:
+                        if sm_cap and len(sm_urls) >= sm_cap:
+                            break
+                        remaining = (sm_cap - len(sm_urls)) if sm_cap else 0
+                        sm_urls.extend(discovery.fetch_sitemap_urls(
+                            sm, user_agent=ua, max_urls=remaining))
+                    res["sitemap"] = sm_urls[:sm_cap] if sm_cap else sm_urls
+                except Exception as e:  # noqa: BLE001 - best effort par seed
+                    _log_error("discover/robots+sitemap", base, e)
             if want_js:
-                res["js"] = discovery.extract_js_endpoints(base, user_agent=ua)
+                try:
+                    res["js"] = discovery.extract_js_endpoints(base, user_agent=ua)
+                except Exception as e:  # noqa: BLE001
+                    _log_error("discover/js", base, e)
             if want_crawl:
-                res["crawl"] = discovery.crawl(
-                    base, max_depth=crawl_depth, max_pages=max_pages, user_agent=ua)
+                try:
+                    res["crawl"] = discovery.crawl(
+                        base, max_depth=crawl_depth, max_pages=max_pages,
+                        user_agent=ua)
+                except Exception as e:  # noqa: BLE001
+                    _log_error("discover/crawl", base, e)
             return res
 
         seeds_in = list(urls)

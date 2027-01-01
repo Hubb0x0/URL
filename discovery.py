@@ -253,7 +253,11 @@ def extract_js_endpoints(
     try:
         resp = requests.get(base_url, timeout=timeout, headers=_headers(user_agent))
         html = resp.text
-    except requests.exceptions.RequestException:
+    except Exception:
+        # Best-effort : une page injoignable OU une URL malformée (requests lève
+        # RequestException, mais urllib3 peut aussi lever LocationParseError /
+        # ValueError qui ne sont PAS des RequestException). On n'abandonne que
+        # cette extraction, jamais le scan.
         return []
 
     script_srcs = _SCRIPT_SRC_RE.findall(html)[:max_scripts]
@@ -265,7 +269,9 @@ def extract_js_endpoints(
                 js_url, timeout=timeout, headers=_headers(user_agent)
             )
             bodies.append(js_resp.text)
-        except requests.exceptions.RequestException:
+        except Exception:
+            # Un <script src> tronqué/encodé (ex. "cdn...%3C") fait lever une
+            # LocationParseError brute : on saute ce script, pas le reste.
             continue
 
     parsed = urlparse(base_url)

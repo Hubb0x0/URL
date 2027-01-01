@@ -460,8 +460,9 @@ Examples:
     parser.add_argument(
         "--async-concurrency",
         type=int,
-        default=100,
-        help="Max concurrent requests for the async backend (default: 100)",
+        default=None,
+        help="Max concurrent requests for the async backend (défaut : 200 en --hq, "
+             "100 sinon). Une valeur explicite l'emporte.",
     )
 
     # --- Crawler / passage à l'échelle ---
@@ -489,6 +490,15 @@ Examples:
         default=5000,
         help="Plafond d'URL de sitemap PAR HÔTE (0 = illimité ; défaut 5000, "
              "aligné sur Wayback/Common Crawl). Évite qu'un site doorway inonde le scan.",
+    )
+    parser.add_argument(
+        "--discover-workers",
+        dest="discover_workers",
+        type=int,
+        default=24,
+        help="Seeds traités EN PARALLÈLE pendant la découverte (robots/sitemap/JS/"
+             "crawl). Défaut 24. C'est le levier n°1 de vitesse sur un gros lot de "
+             "seeds. Plafonné à 64 côté pipeline pour ne pas saturer.",
     )
     parser.add_argument(
         "--hq",
@@ -1353,7 +1363,11 @@ def build_url_list(settings: Dict[str, Any], progress=None, prov_map=None,
             return res
 
         seeds_in = list(urls)
-        workers = max(1, min(len(seeds_in), int(g("discover_workers") or 5)))
+        # Parallélisme de la découverte par seed : levier n°1 de vitesse sur un
+        # gros lot. Défaut 24, plafonné à 64 (au-delà on sature sockets/CPU sans
+        # gagner), et jamais plus que le nombre de seeds.
+        _dw = int(g("discover_workers") or 24)
+        workers = max(1, min(len(seeds_in), _dw, 64))
         note("discover", len(discovered))
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as _ex:
@@ -1749,6 +1763,11 @@ def _settings_from_args(args) -> Dict[str, Any]:
             _sub = _wl / "subdomains.txt"
             if _sub.exists():
                 args.dns_brute_wordlist = str(_sub)
+    # Concurrence async : défaut 200 en HQ (gros volumes), 100 sinon. Une valeur
+    # explicite passée en CLI (--async-concurrency N) l'emporte toujours.
+    _ac = getattr(args, "async_concurrency", None)
+    if _ac is None:
+        _ac = 200 if getattr(args, "hq", False) else 100
     return {
         "input_file": args.input,
         "tranco": args.tranco, "tranco_top": args.tranco_top,
@@ -1777,7 +1796,8 @@ def _settings_from_args(args) -> Dict[str, Any]:
         "threads": args.threads, "delay": args.delay,
         "user_agent": args.user_agent, "verify_tls": not args.no_verify_tls,
         "calibrate": not args.no_calibrate,
-        "async_mode": args.async_mode, "async_concurrency": args.async_concurrency,
+        "async_mode": args.async_mode, "async_concurrency": _ac,
+        "discover_workers": getattr(args, "discover_workers", 24),
         "rank": args.rank_sites,
         # Scan actif ciblé (activé d'office par --auto / profil Complet). Toujours
         # cadré sur le périmètre : apex déclarés pour le DNS, URL en périmètre pour les params.

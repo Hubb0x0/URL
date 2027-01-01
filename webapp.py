@@ -441,6 +441,9 @@ def _settings_from_form(data: Dict[str, Any]) -> Dict[str, Any]:
         "verify_tls": True,
         "async_mode": bool(data.get("async_mode")),
         "async_concurrency": int(data.get("async_concurrency") or 100),
+        # Parallélisme de la découverte par seed (robots/sitemap/JS/crawl) : levier
+        # n°1 de vitesse sur un gros lot. Défaut 24, plafonné à 64 côté pipeline.
+        "discover_workers": int(data.get("discover_workers") or 24),
         "rank": True,
         # Scan actif ciblé (opt-in). Cadré sur le périmètre : apex déclarés pour
         # le brute DNS, URL en périmètre pour le fuzzing de paramètres.
@@ -752,7 +755,8 @@ nav.tabs a.on{color:var(--fg);background:var(--panel);border-color:var(--line)}
       <input type="number" id="timeout" value="6" placeholder="timeout s">
     </div>
     <label class="chk"><input type="checkbox" id="async_mode" checked> validation rapide (async) — ~10× plus vite sur gros volumes</label>
-    <p class="hint">concurrence async <input type="number" id="async_concurrency" value="100" style="width:70px;display:inline"></p>
+    <p class="hint">concurrence async <input type="number" id="async_concurrency" value="200" style="width:70px;display:inline"></p>
+    <p class="hint">seeds en parallèle (découverte) <input type="number" id="discover_workers" value="24" min="1" max="64" style="width:70px;display:inline"> — levier n°1 de vitesse sur un gros lot (max 64)</p>
 
     <h2>Inventaire &amp; corrélation</h2>
     <label class="chk"><input type="checkbox" id="correlate" checked> regrouper les domaines par organisation (certificat + apex + hébergement)</label>
@@ -911,9 +915,11 @@ function applyProfile(p){
     document.getElementById('param_fuzz_wordlist').value='';
     document.getElementById('sitemap_max').value=-1;
     document.getElementById('depth').value=1;
+    document.getElementById('async_concurrency').value=200;  // gros volumes en HQ
     return;
   }
   setChk('hq',false);
+  document.getElementById('async_concurrency').value=100;
   document.getElementById('sitemap_max').value=5000;
   // Un profil pré-coche les options avancées : le novice n'a rien à toucher.
   const full = (p==='complet');
@@ -988,7 +994,7 @@ async function launch(){
     'fetch_majestic','fetch_umbrella','list_top','katana','crawl','common_crawl','wayback',
     'discover','extract_js','crt_sh','paths','wordlist','extensions','api_key','smtp','config',
     'dns_brute','dns_brute_wordlist','param_fuzz','param_fuzz_wordlist','param_fuzz_max_urls','param_fuzz_batch',
-    'depth','validate','threads','timeout','async_mode','async_concurrency','correlate','correlate_dns','correlate_asn','scope_extra',
+    'depth','validate','threads','timeout','async_mode','async_concurrency','discover_workers','correlate','correlate_dns','correlate_asn','scope_extra',
     'feed_reps_per_template','feed_misc_per_host','feed_host_cap','feed_keep_assets','hq','sitemap_max'];
   const body={};ids.forEach(i=>body[i]=val(i));
   document.getElementById('go').disabled=true;
